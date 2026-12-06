@@ -37,3 +37,4 @@ function isPayMongoConfigured() {
            !empty(PAYMONGO_PUBLIC_KEY) &&
            PAYMONGO_SECRET_KEY !== 'sk_test_xxxxxxxxxxxxxxxxxxxx';
 }
+

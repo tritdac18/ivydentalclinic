@@ -39,3 +39,4 @@ define('VERIFICATION_CODE_EXPIRY_MINUTES', 15);
 function isGmailConfigured() {
     return file_exists(GMAIL_CREDENTIALS_PATH);
 }
+
