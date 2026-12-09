@@ -6,6 +6,7 @@
 
 require_once __DIR__ . '/../config/db.php';
 require_once __DIR__ . '/../config/gmail_config.php';
+require_once __DIR__ . '/../config/payment_mode.php';
 
 // Load Google API Client
 // Priority 1: Try Composer autoloader (recommended)
@@ -75,68 +76,94 @@ if (file_exists(__DIR__ . '/../vendor/autoload.php')) {
 class EmailService {
     private $client;
     private $service;
+    private $demoCaptureOnly = false;
     
-    public function __construct() {
-        if (!isGmailConfigured()) {
-            throw new Exception('Gmail API is not configured. Please set up credentials.json');
+    public function __construct($demoCaptureOnly = false) {
+        if ($demoCaptureOnly) {
+            if (!isDemoPaymentMode()) {
+                throw new Exception('Local email previews are only available in demo payment mode.');
+            }
+
+            $this->demoCaptureOnly = true;
+            return;
         }
-        
+        // Gmail client is initialized lazily in ensureGmailReady() so DB-only
+        // operations (generateVerificationCode, saveVerificationCode, verifyCode)
+        // never fail when Gmail OAuth tokens are missing or expired.
+    }
+
+    private function ensureGmailReady() {
+        if ($this->service !== null) {
+            return;
+        }
+
+        if (!isGmailConfigured()) {
+            throw new Exception('Gmail API is not configured. Please place credentials.json in config/ and visit auth/google/setup.php.');
+        }
+
         $this->client = new \Google\Client();
-        
+        $this->client->setAccessType('offline');
+        $this->client->setPrompt('select_account consent');
+
         // Load credentials and handle both 'web' and 'installed' types
         $credentials = json_decode(file_get_contents(GMAIL_CREDENTIALS_PATH), true);
         if (isset($credentials['web'])) {
-            // Web application type
             $this->client->setClientId($credentials['web']['client_id']);
             $this->client->setClientSecret($credentials['web']['client_secret']);
-            if (isset($credentials['web']['redirect_uris']) && !empty($credentials['web']['redirect_uris'])) {
-                $this->client->setRedirectUri($credentials['web']['redirect_uris'][0]);
-            } else {
-                $this->client->setRedirectUri(GMAIL_REDIRECT_URI);
-            }
+            $this->client->setRedirectUri(GMAIL_REDIRECT_URI);
         } elseif (isset($credentials['installed'])) {
-            // Desktop app type (original)
             $this->client->setAuthConfig(GMAIL_CREDENTIALS_PATH);
+            $this->client->setRedirectUri(GMAIL_REDIRECT_URI);
         } else {
             throw new Exception('Invalid credentials.json format. Must have either "web" or "installed" key.');
         }
-        
+
         $this->client->addScope(GMAIL_SCOPE);
-        if (!isset($credentials['web'])) {
-            // Only set redirect URI if using installed type
-            $this->client->setRedirectUri(GMAIL_REDIRECT_URI);
-        }
-        
+
         // Load token if exists
+        $savedToken = null;
         if (file_exists(GMAIL_TOKEN_PATH)) {
-            $accessToken = json_decode(file_get_contents(GMAIL_TOKEN_PATH), true);
-            $this->client->setAccessToken($accessToken);
-        }
-        
-        // Refresh token if expired
-        if ($this->client->isAccessTokenExpired()) {
-            if ($this->client->getRefreshToken()) {
-                $this->client->fetchAccessTokenWithRefreshToken($this->client->getRefreshToken());
-                file_put_contents(GMAIL_TOKEN_PATH, json_encode($this->client->getAccessToken()));
-            } else {
-                throw new Exception('Gmail authorization required. Please visit: ' . $this->getAuthUrl());
+            $savedToken = json_decode(file_get_contents(GMAIL_TOKEN_PATH), true);
+            if (is_array($savedToken)) {
+                $this->client->setAccessToken($savedToken);
             }
         }
-        
+
+        // Refresh token if expired
+        if ($this->client->isAccessTokenExpired()) {
+            $refreshToken = $this->client->getRefreshToken();
+            if (!$refreshToken && is_array($savedToken) && !empty($savedToken['refresh_token'])) {
+                $refreshToken = $savedToken['refresh_token'];
+            }
+
+            if ($refreshToken) {
+                $newToken = $this->client->fetchAccessTokenWithRefreshToken($refreshToken);
+                if (isset($newToken['error'])) {
+                    $errDetail = $newToken['error_description'] ?? $newToken['error'];
+                    throw new Exception('Gmail token expired or revoked (' . $errDetail . '). Please re-authorize at auth/google/setup.php?force=1');
+                }
+                if (empty($newToken['refresh_token'])) {
+                    $newToken['refresh_token'] = $refreshToken;
+                }
+                file_put_contents(GMAIL_TOKEN_PATH, json_encode($newToken));
+            } else {
+                throw new Exception('Gmail authorization required (token missing or has no refresh token). Please visit auth/google/setup.php?force=1');
+            }
+        }
+
         // Create Gmail service
-        // The Gmail service class is generated dynamically by the Google Client library
         if (!class_exists('Google\Service\Gmail')) {
-            // Try to load it manually if autoloader didn't catch it
             $gmailPath = __DIR__ . '/../vendor/google/apiclient/src/Google/Service/Gmail.php';
             if (file_exists($gmailPath)) {
                 require_once $gmailPath;
             }
         }
-        
+
         $this->service = new \Google\Service\Gmail($this->client);
     }
     
     public function getAuthUrl() {
+        $this->ensureGmailReady();
         return $this->client->createAuthUrl();
     }
     
@@ -203,6 +230,7 @@ class EmailService {
         $body = $this->getVerificationEmailTemplate($code);
         
         try {
+            $this->ensureGmailReady();
             if (!$this->service) {
                 throw new Exception('Gmail service is not initialized');
             }
@@ -226,16 +254,41 @@ class EmailService {
         $rawMessage .= "Content-Type: text/html; charset=UTF-8\r\n";
         $rawMessage .= "\r\n{$htmlBody}";
         
-        $message->setRaw(base64_encode($rawMessage));
+        $encoded = rtrim(strtr(base64_encode($rawMessage), '+/', '-_'), '=');
+        $message->setRaw($encoded);
         
         return $message;
     }
     
-    public function sendPaymentConfirmationEmail($email, $amount, $appointment_id, $service_name) {
-        $subject = 'Ivy Dental Clinic - Payment Confirmation';
-        $body = $this->getPaymentConfirmationTemplate($amount, $appointment_id, $service_name);
+    public function sendPaymentConfirmationEmail($email, $amount, $appointment_id, $service_name, $isDemo = false) {
+        if ($isDemo !== $this->demoCaptureOnly) {
+            throw new Exception('Demo payment emails must be captured locally and cannot be sent.');
+        }
         
+        $subject = ($isDemo ? '[DEMO - NOT SENT] ' : '') . 'Ivy Dental Clinic - Payment Confirmation';
+        $body = $this->getPaymentConfirmationTemplate(
+            $amount,
+            $appointment_id,
+            $service_name,
+            $isDemo ? 'Demo Payment (No Charge)' : 'PayMongo',
+            $isDemo
+        );
+
+        if ($this->demoCaptureOnly) {
+            if (session_status() !== PHP_SESSION_ACTIVE) {
+                throw new Exception('A session is required to store the local email preview.');
+            }
+
+            $_SESSION['demo_payment_email_preview'] = [
+                'recipient' => $email,
+                'subject' => $subject,
+                'body' => $body
+            ];
+            return true;
+        }
+
         try {
+            $this->ensureGmailReady();
             if (!$this->service) {
                 throw new Exception('Gmail service is not initialized');
             }
@@ -249,7 +302,16 @@ class EmailService {
         }
     }
     
-    private function getPaymentConfirmationTemplate($amount, $appointment_id, $service_name) {
+    private function getPaymentConfirmationTemplate($amount, $appointment_id, $service_name, $payment_method = 'PayMongo', $isDemo = false) {
+        $service_name = htmlspecialchars($service_name, ENT_QUOTES, 'UTF-8');
+        $payment_method = htmlspecialchars($payment_method, ENT_QUOTES, 'UTF-8');
+        $demo_notice = $isDemo
+            ? "<div style='background:#fff4d6;border:1px solid #e6b94a;padding:14px;margin:15px 0;color:#684d00'><strong>DEMO ONLY:</strong> No money was collected. This preview was stored locally and was not sent.</div>"
+            : '';
+        $appointment_notice = $isDemo
+            ? 'The demo appointment status has been set to Scheduled. No reminder email will be sent by this simulation.'
+            : 'Your appointment has been confirmed. You will receive a reminder before your scheduled appointment.';
+
         return "
         <!DOCTYPE html>
         <html>
@@ -273,18 +335,19 @@ class EmailService {
                 </div>
                 <div class='content'>
                     <h2>Payment Confirmation</h2>
-                    <p>Thank you for your payment! We have successfully received your downpayment via PayMongo.</p>
+                    {$demo_notice}
+                    <p>" . ($isDemo ? 'This is a local payment simulation.' : 'Thank you for your payment! We have successfully received your downpayment via PayMongo.') . "</p>
                     
                     <div class='amount'>₱" . number_format($amount, 2) . "</div>
                     
                     <div class='info-box'>
                         <p><strong>Appointment ID:</strong> #{$appointment_id}</p>
                         <p><strong>Service:</strong> {$service_name}</p>
-                        <p><strong>Payment Method:</strong> PayMongo</p>
+                        <p><strong>Payment Method:</strong> {$payment_method}</p>
                         <p><strong>Payment Date:</strong> " . date('F d, Y h:i A') . "</p>
                     </div>
                     
-                    <p>Your appointment has been confirmed. You will receive a reminder before your scheduled appointment.</p>
+                    <p>{$appointment_notice}</p>
                     <p>If you have any questions, please don't hesitate to contact us.</p>
                 </div>
                 <div class='footer'>
@@ -338,6 +401,7 @@ class EmailService {
         $body = $this->getStaffActivationEmailTemplate($first_name, $activation_url);
         
         try {
+            $this->ensureGmailReady();
             if (!$this->service) {
                 throw new Exception('Gmail service is not initialized');
             }
@@ -417,6 +481,7 @@ class EmailService {
         $body = $this->getMaintenanceReminderTemplate($patient_name, $service_name, $next_due_date, $reminder_type);
         
         try {
+            $this->ensureGmailReady();
             if (!$this->service) {
                 throw new Exception('Gmail service is not initialized');
             }

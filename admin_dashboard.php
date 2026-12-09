@@ -78,69 +78,81 @@ function isStaffProfileComplete(int $staff_id): bool
 }
 $profile_complete = isStaffProfileComplete((int)$_SESSION['user_id']);
 
-// ── Auto-verify pending PayMongo payments ───────────────────────────────────
+// ── Auto-verify pending PayMongo payments (skipped in demo mode) ────────────
 try {
-    require_once __DIR__ . '/services/payment_service.php';
-    $paymentService = new PaymentService();
-    $conn = getDBConnection();
+    require_once __DIR__ . '/config/payment_mode.php';
+    if (!isDemoPaymentMode()) {
+        require_once __DIR__ . '/services/payment_service.php';
+        $paymentService = new PaymentService();
+        $conn = getDBConnection();
 
-    $stmt = $conn->prepare("
-        SELECT payment_id, appointment_id, invoice_id, patient_id,
-               amount, transaction_id, payment_type, payment_status, payment_method
-        FROM tbl_payments
-        WHERE payment_method = 'E-Wallet'
-          AND transaction_id LIKE 'PM-LINK-%'
-          AND payment_status != 'Completed'
-        ORDER BY created_at DESC
-        LIMIT 50
-    ");
-    $stmt->execute();
-    $pendingPayments = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
-    $stmt->close();
+        $stmt = $conn->prepare("
+            SELECT payment_id, appointment_id, invoice_id, patient_id,
+                   amount, transaction_id, payment_type, payment_status, payment_method
+            FROM tbl_payments
+            WHERE payment_method = 'E-Wallet'
+              AND transaction_id LIKE 'PM-LINK-%'
+              AND payment_status != 'Completed'
+            ORDER BY created_at DESC
+            LIMIT 50
+        ");
+        $stmt->execute();
+        $pendingPayments = $stmt->get_result()->fetch_all(MYSQLI_ASSOC);
+        $stmt->close();
 
-    foreach ($pendingPayments as $payment) {
-        $linkId = str_replace(['PM-LINK-', 'link_'], '', $payment['transaction_id']);
+        foreach ($pendingPayments as $payment) {
+            $linkId = str_replace(['PM-LINK-', 'link_'], '', $payment['transaction_id']);
 
-        $linkStatus = $paymentService->getPaymentLinkStatus($linkId)
-                   ?: $paymentService->getPaymentLinkStatus('link_' . $linkId)
-                   ?: (strpos($payment['transaction_id'], 'link_') !== false
-                        ? $paymentService->getPaymentLinkStatus($payment['transaction_id'])
-                        : null);
+            $linkStatus = $paymentService->getPaymentLinkStatus($linkId)
+                       ?: $paymentService->getPaymentLinkStatus('link_' . $linkId)
+                       ?: (strpos($payment['transaction_id'], 'link_') !== false
+                            ? $paymentService->getPaymentLinkStatus($payment['transaction_id'])
+                            : null);
 
-        if ($linkStatus && $linkStatus['success'] && $linkStatus['is_paid'] && $payment['payment_status'] !== 'Completed') {
-            $upd = $conn->prepare("UPDATE tbl_payments SET payment_status = 'Completed', payment_date = NOW() WHERE payment_id = ? AND payment_status != 'Completed'");
-            $upd->bind_param('i', $payment['payment_id']);
-            $upd->execute();
-            $affected = $conn->affected_rows;
-            $upd->close();
+            if ($linkStatus && $linkStatus['success'] && $linkStatus['is_paid'] && $payment['payment_status'] !== 'Completed') {
+                $upd = $conn->prepare("UPDATE tbl_payments SET payment_status = 'Completed', payment_date = NOW() WHERE payment_id = ? AND payment_status != 'Completed'");
+                $upd->bind_param('i', $payment['payment_id']);
+                $upd->execute();
+                $affected = $conn->affected_rows;
+                $upd->close();
 
-            if ($affected > 0) {
-                if ($payment['payment_type'] === 'Downpayment' && $payment['appointment_id']) {
-                    $ua = $conn->prepare("UPDATE tbl_appointments SET status = 'Scheduled' WHERE appointment_id = ?");
-                    $ua->bind_param('i', $payment['appointment_id']);
-                    $ua->execute(); $ua->close();
-                } elseif ($payment['payment_type'] === 'Invoice Payment' && $payment['invoice_id']) {
-                    $ts = $conn->prepare("SELECT i.total_amount, COALESCE(SUM(CASE WHEN p.payment_status = 'Completed' THEN p.amount ELSE 0 END),0) AS total_paid FROM tbl_invoices i LEFT JOIN tbl_payments p ON i.invoice_id = p.invoice_id WHERE i.invoice_id = ? GROUP BY i.invoice_id");
-                    $ts->bind_param('i', $payment['invoice_id']);
-                    $ts->execute();
-                    $inv = $ts->get_result()->fetch_assoc();
-                    $ts->close();
-                    if ($inv) {
-                        $new_inv_status = ((float)$inv['total_paid'] >= ((float)$inv['total_amount'] - 0.01)) ? 'Paid' : 'Partial';
-                        $ui = $conn->prepare("UPDATE tbl_invoices SET payment_status = ? WHERE invoice_id = ?");
-                        $ui->bind_param('si', $new_inv_status, $payment['invoice_id']);
-                        $ui->execute(); $ui->close();
-                        if ($new_inv_status === 'Paid') {
-                            $ua2 = $conn->prepare("UPDATE tbl_appointments SET status = 'Completed' WHERE appointment_id = (SELECT appointment_id FROM tbl_invoices WHERE invoice_id = ?) AND status != 'Completed'");
-                            $ua2->bind_param('i', $payment['invoice_id']);
-                            $ua2->execute(); $ua2->close();
+                if ($affected > 0) {
+                    if ($payment['payment_type'] === 'Downpayment' && $payment['appointment_id']) {
+                        $ua = $conn->prepare("UPDATE tbl_appointments SET status = 'Scheduled' WHERE appointment_id = ?");
+                        $ua->bind_param('i', $payment['appointment_id']);
+                        $ua->execute(); $ua->close();
+                    } elseif ($payment['payment_type'] === 'Invoice Payment' && $payment['invoice_id']) {
+                        $ts = $conn->prepare("
+                            SELECT i.total_amount, i.appointment_id,
+                                   COALESCE(SUM(CASE WHEN p.payment_status = 'Completed' THEN p.amount ELSE 0 END), 0) AS invoice_paid,
+                                   (SELECT COALESCE(SUM(dp.amount), 0)
+                                    FROM tbl_payments dp
+                                    WHERE dp.appointment_id = i.appointment_id
+                                      AND dp.payment_type = 'Downpayment'
+                                      AND dp.payment_status = 'Completed') AS downpayment_paid
+                            FROM tbl_invoices i
+                            LEFT JOIN tbl_payments p ON i.invoice_id = p.invoice_id
+                            WHERE i.invoice_id = ?
+                            GROUP BY i.invoice_id, i.total_amount, i.appointment_id
+                        ");
+                        $ts->bind_param('i', $payment['invoice_id']);
+                        $ts->execute();
+                        $inv = $ts->get_result()->fetch_assoc();
+                        $ts->close();
+                        if ($inv) {
+                            $settled = (float)$inv['invoice_paid'] + (float)$inv['downpayment_paid'];
+                            $new_inv_status = ($settled >= ((float)$inv['total_amount'] - 0.01)) ? 'Paid' : 'Partial';
+                            $ui = $conn->prepare("UPDATE tbl_invoices SET payment_status = ? WHERE invoice_id = ?");
+                            $ui->bind_param('si', $new_inv_status, $payment['invoice_id']);
+                            $ui->execute(); $ui->close();
+                            // Appointment status remains Scheduled until dentist confirms check-up
                         }
                     }
                 }
             }
         }
+        $conn->close();
     }
-    $conn->close();
 } catch (Exception $e) {
     error_log('PayMongo auto-verification error: ' . $e->getMessage());
 }
@@ -197,8 +209,14 @@ try {
     $s3 = $conn->query("SELECT COUNT(*) AS cnt FROM tbl_appointments WHERE status='Scheduled'");
     $stats['pending_count'] = (int)$s3->fetch_assoc()['cnt'];
 
-    $s4 = $conn->query("SELECT SUM(price) AS total FROM tbl_appointments WHERE MONTH(scheduled_datetime)=MONTH(CURDATE()) AND YEAR(scheduled_datetime)=YEAR(CURDATE()) AND status='Completed'");
-    $stats['revenue_mtd'] = (float)($s4->fetch_assoc()['total'] ?? 0);
+    $s4 = $conn->query("
+        SELECT COALESCE(SUM(amount), 0) AS total
+        FROM tbl_payments
+        WHERE payment_status = 'Completed'
+          AND MONTH(COALESCE(payment_date, created_at)) = MONTH(CURDATE())
+          AND YEAR(COALESCE(payment_date, created_at)) = YEAR(CURDATE())
+    ");
+    $stats['revenue_mtd'] = (float)($s4 ? ($s4->fetch_assoc()['total'] ?? 0) : 0);
 
     $conn->close();
 } catch (Exception $e) {
@@ -208,5 +226,7 @@ try {
 // ── View variables ──────────────────────────────────────────────────────────
 $page_title = 'Dashboard';
 
-// ── Render view ────────────────────────────────────────────────────────────
+// ── Render view (shared layout; role-specific content) ─────────────────────
+layout_begin(['title' => $page_title]);
 include ROOT_PATH . '/views/staff/dashboard.php';
+layout_end();

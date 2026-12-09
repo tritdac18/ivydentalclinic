@@ -1,4 +1,4 @@
-﻿<?php
+<?php
 require_once 'config/db.php';
 require_once 'config/security.php';
 
@@ -274,7 +274,7 @@ include ROOT_PATH . '/views/layout/header.php';
 <p class="text-xs font-semibold mb-2">Activation Link (for manual distribution):</p>
 <div class="flex items-center gap-2">
 <input type="text" id="activationLink" value="<?php echo htmlspecialchars($_SESSION['last_activation_url']); ?>" readonly class="flex-1 text-xs px-2 py-1 border border-slate-300 dark:border-slate-600 rounded bg-white dark:bg-slate-700 text-slate-900 dark:text-white">
-<button onclick="copyActivationLink()" class="px-3 py-1 bg-primary text-white text-xs rounded hover:bg-blue-700 transition-colors">Copy</button>
+<button onclick="copyActivationLink(this)" class="px-3 py-1 bg-primary text-white text-xs rounded hover:bg-blue-700 transition-colors">Copy</button>
 </div>
 <p class="text-xs text-slate-600 dark:text-slate-400 mt-2">Send this link to: <?php echo htmlspecialchars($_SESSION['last_activation_email'] ?? ''); ?></p>
 </div>
@@ -471,7 +471,6 @@ if ($patients_page > 1) {
 </div>
 </div>
 </div>
-</main>
         </main><!-- /.main -->
     </div><!-- /flex-1 -->
 </div><!-- /flex min-h-screen -->
@@ -536,13 +535,12 @@ function closeCreateStaffModal(event) {
     const modal = document.getElementById(\"createStaffModal\");
     if (modal) { modal.classList.add(\"hidden\"); modal.classList.remove(\"flex\"); }
 }
-function copyActivationLink() {
+function copyActivationLink(button) {
     const linkInput = document.getElementById(\"activationLink\");
     if (linkInput) {
         linkInput.select();
         linkInput.setSelectionRange(0, 99999);
         document.execCommand(\"copy\");
-        const button = event.target;
         const originalText = button.textContent;
         button.textContent = \"Copied!\";
         button.classList.add(\"bg-green-600\");

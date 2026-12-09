@@ -1,6 +1,8 @@
-﻿<?php
+<?php
 require_once 'config/db.php';
 require_once 'config/security.php';
+require_once 'config/payment_mode.php';
+require_once 'functions/layout.php';
 require_once 'functions/dentist_availability.php';
 
 // Set security headers and check login
@@ -456,6 +458,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $update_stmt->execute();
                             $update_stmt->close();
                             
+                            ensureInvoiceForAppointment($conn, (int)$appointment_id);
                             $payment_stmt->close();
                             $conn->close();
                             
@@ -1067,6 +1070,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 } else {
                     $action_message = "Only patients can reschedule appointments.";
                 }
+            } elseif ($action === 'complete_appointment') {
+                // Only the assigned dentist can confirm check-up completion
+                if ($user_type === 'staff' && $user_role === 'Dentist') {
+                    $complete_stmt = $conn->prepare("
+                        UPDATE tbl_appointments
+                        SET status = 'Completed'
+                        WHERE appointment_id = ?
+                          AND dentist_id = ?
+                          AND status IN ('Scheduled', 'Confirmed')
+                    ");
+                    $complete_stmt->bind_param("ii", $appointment_id, $_SESSION['user_id']);
+                    if ($complete_stmt->execute() && $complete_stmt->affected_rows > 0) {
+                        $complete_stmt->close();
+                        require_once __DIR__ . '/services/maintenance_service.php';
+                        MaintenanceService::handleAppointmentCompletion($appointment_id);
+                        $_SESSION['action_message'] = "Check-up confirmed and appointment marked as Completed.";
+                        $conn->close();
+                        header("Location: appointments.php");
+                        exit();
+                    } else {
+                        $action_message = "Unable to mark appointment completed. Ensure it is assigned to you and currently Scheduled.";
+                        $complete_stmt->close();
+                    }
+                } else {
+                    $action_message = "Only the assigned dentist can confirm a check-up as Completed.";
+                }
             }
             
             $conn->close();
@@ -1442,25 +1471,19 @@ try {
         }
     }
     
-    // Fetch dentists list for selection - EXACT COPY from book_appointment.php (OUTSIDE conditional)
+    // Fetch dentists list for selection
     $dentists_list = [];
     $dentist_services = []; // Map dentist_id => array of service_ids they can perform
-    
-    // DEBUG: Log that we're attempting to fetch dentists
-    error_log("DEBUG appointments.php: Starting dentist fetch...");
     
     try {
         $dentist_stmt = $conn->prepare("SELECT staff_id, first_name, last_name FROM tbl_staff WHERE role IN ('Dentist', 'Admin') ORDER BY last_name, first_name");
         if ($dentist_stmt) {
             if ($dentist_stmt->execute()) {
                 $dentist_result = $dentist_stmt->get_result();
-                $count = 0;
                 while ($row = $dentist_result->fetch_assoc()) {
                     $dentists_list[] = $row;
                     $dentist_services[$row['staff_id']] = []; // Initialize empty array
-                    $count++;
                 }
-                error_log("DEBUG appointments.php: Successfully fetched {$count} dentists");
                 $dentist_stmt->close();
             } else {
                 error_log("ERROR appointments.php: Failed to execute dentist query: " . $dentist_stmt->error);
@@ -1471,9 +1494,6 @@ try {
     } catch (Exception $e) {
         error_log("CRITICAL ERROR appointments.php fetching dentists: " . $e->getMessage());
     }
-    
-    // DEBUG: Log final count
-    error_log("DEBUG appointments.php: Final dentists_list count: " . count($dentists_list));
     
     // Fetch dentist-service relationships (specializations)
     // Check multiple possible table structures:
@@ -1837,16 +1857,8 @@ if ($next_month > 12) {
 
 // Get filter from URL
 $filter = isset($_GET['filter']) ? $_GET['filter'] : 'upcoming';
+layout_begin(['title' => 'Appointments']);
 ?>
-<?php
-$page_title = 'Appointments';
-include ROOT_PATH . '/views/layout/header.php';
-?>
-<div class="flex min-h-screen">
-    <?php include ROOT_PATH . '/views/layout/sidebar_staff.php'; ?>
-    <div class="flex-1 flex flex-col lg:ml-64">
-        <?php include ROOT_PATH . '/views/layout/topbar.php'; ?>
-<main class="flex-grow w-full max-w-7xl mx-auto px-4 md:px-8 py-8">
 <?php 
 // Check for action message from session
 if (isset($_SESSION['action_message'])) {
@@ -2089,7 +2101,7 @@ for ($day = 1; $day <= $days_in_month; $day++) {
         ];
         $apt_json = htmlspecialchars(json_encode($apt_data), ENT_QUOTES, 'UTF-8');
         
-        echo '<div class="mt-2 w-full ' . $apt_color . ' text-white rounded px-2 py-1.5 shadow-md transform hover:scale-[1.02] transition-transform cursor-pointer" data-apt=\'' . $apt_json . '\' onclick="showAppointmentDetails(JSON.parse(this.dataset.apt))">';
+        echo '<div class="mt-2 w-full ' . $apt_color . ' text-white rounded px-2 py-1.5 shadow-md transform hover:scale-[1.02] transition-transform cursor-pointer" data-apt=\'' . $apt_json . '\' onclick="showAppointmentDetailsFromEl(this)">';
         echo '<p class="text-xs font-bold truncate">' . $apt_time . '</p>';
         echo '<p class="text-[10px] opacity-90 truncate">' . $service . '</p>';
         if ($is_admin && isset($apt['patient_first_name'])) {
@@ -2123,7 +2135,7 @@ for ($day = 1; $day <= $days_in_month; $day++) {
         ];
         $apt_json = htmlspecialchars(json_encode($apt_data), ENT_QUOTES, 'UTF-8');
         
-        echo '<div class="mt-2 w-full bg-green-500 text-white rounded px-2 py-1.5 shadow-md transform hover:scale-[1.02] transition-transform cursor-pointer" data-apt=\'' . $apt_json . '\' onclick="showAppointmentDetails(JSON.parse(this.dataset.apt))">';
+        echo '<div class="mt-2 w-full bg-green-500 text-white rounded px-2 py-1.5 shadow-md transform hover:scale-[1.02] transition-transform cursor-pointer" data-apt=\'' . $apt_json . '\' onclick="showAppointmentDetailsFromEl(this)">';
         echo '<p class="text-xs font-bold truncate">' . $apt_time . '</p>';
         echo '<p class="text-[10px] opacity-90 truncate">' . $service . '</p>';
         if ($is_admin && isset($apt['patient_first_name'])) {
@@ -2290,7 +2302,7 @@ if (empty($display_appointments)) {
         echo '<div class="flex flex-col gap-2 mt-1">';
         echo '<div class="flex items-center gap-2 text-[#0d131b] dark:text-slate-200 text-sm font-medium">';
         echo '<span class="material-symbols-outlined text-base">schedule</span>';
-        echo $apt_date->format('M d, Y â€¢ h:i A');
+        echo $apt_date->format('M d, Y • h:i A');
         echo '</div>';
             echo '</div>';
         if ($status === 'completed') {
@@ -2328,11 +2340,6 @@ if (empty($display_appointments)) {
 </div>
 </div>
 </div>
-</div>
-</main>
-        </main><!-- /.main -->
-    </div><!-- /flex-1 -->
-</div><!-- /flex min-h-screen -->
 <?php ob_start(); ?>
 
 <!-- Appointment Details Modal -->
@@ -2388,6 +2395,15 @@ document.addEventListener('DOMContentLoaded', function() {
     }
 });
 
+function showAppointmentDetailsFromEl(el) {
+    if (!el || !el.dataset || !el.dataset.apt) return;
+    try {
+        showAppointmentDetails(JSON.parse(el.dataset.apt));
+    } catch (e) {
+        console.error('Failed to parse appointment data:', e);
+    }
+}
+
 function showAppointmentDetails(apt) {
     const modal = document.getElementById('appointmentModal');
     const content = document.getElementById('appointmentModalContent');
@@ -2409,9 +2425,11 @@ function showAppointmentDetails(apt) {
         statusBadge = '<span class="bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-400 px-2 py-1 rounded-full text-xs font-semibold">Cancelled</span>';
     }
     
-    // Only patients can edit/reschedule - admins cannot reschedule
+    // Only patients can edit/reschedule; only the dentist can confirm check-up completion
     const isAdmin = <?php echo $is_admin ? 'true' : 'false'; ?>;
+    const isDentist = <?php echo $is_dentist ? 'true' : 'false'; ?>;
     const canEdit = !isAdmin && (apt.status === 'Confirmed' || apt.status === 'Scheduled' || apt.status === 'Pending') && apt.status !== 'Missed';
+    const canConfirmCheckup = isDentist && (apt.status === 'Scheduled' || apt.status === 'Confirmed');
     
     content.innerHTML = `
         <div class="space-y-3">
@@ -2445,10 +2463,20 @@ function showAppointmentDetails(apt) {
             ${apt.price !== 'N/A' ? `
             <div>
                 <p class="text-xs text-[#4c6c9a] dark:text-slate-400 font-medium">Price</p>
-                <p class="text-base font-bold text-[#0d131b] dark:text-white">â‚±${apt.price}</p>
+                <p class="text-base font-bold text-[#0d131b] dark:text-white">₱${apt.price}</p>
             </div>
             ` : ''}
         </div>
+        ${canConfirmCheckup ? `
+        <form method="POST" action="" class="pt-4 border-t border-[#e7ecf3] dark:border-slate-700" onsubmit="return confirm('Confirm that the patient\'s check-up is completed?');">
+            <input type="hidden" name="action" value="complete_appointment">
+            <input type="hidden" name="appointment_id" value="${apt.id}">
+            <button type="submit" class="w-full rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white py-2.5 text-sm font-semibold transition-colors flex items-center justify-center gap-2">
+                <span class="material-symbols-outlined text-base">check_circle</span>
+                Confirm Check-up Completed
+            </button>
+        </form>
+        ` : ''}
         ${canEdit ? `
         <div class="flex gap-2 pt-4 border-t border-[#e7ecf3] dark:border-slate-700">
             <a href="book_appointment.php?edit=${apt.id}" class="w-full rounded-lg border border-[#cfd9e7] dark:border-slate-600 bg-white dark:bg-[#1a2634] text-[#0d131b] dark:text-white py-2 text-sm font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors text-center">
@@ -2479,57 +2507,8 @@ function closeAppointmentModal(event) {
 document.addEventListener('keydown', function(e) {
     if (e.key === 'Escape') {
         closeAppointmentModal();
-        closeConfirmModal();
     }
 });
-
-// Reschedule now redirects to booking page - function removed
-
-// Cancel function removed - appointments cannot be cancelled by any user
-
-function closeConfirmModal(event) {
-    if (event && event.target !== event.currentTarget) return;
-    const modal = document.getElementById('confirmModal');
-    modal.classList.add('hidden');
-    modal.classList.remove('flex');
-}
-</script>
-
-<!-- Confirmation Modal -->
-<div id="confirmModal" class="fixed inset-0 bg-black/50 z-50 hidden items-center justify-center p-4" onclick="closeConfirmModal(event)">
-<div class="bg-white dark:bg-[#1a2634] rounded-xl shadow-xl max-w-md w-full p-6" onclick="event.stopPropagation()">
-<div id="confirmModalContent">
-<!-- Content will be populated by JavaScript -->
-</div>
-</div>
-</div>
-
-<script>
-// Logout confirmation
-function confirmLogout(event) {
-    event.preventDefault();
-    const modal = document.getElementById('confirmModal');
-    const content = document.getElementById('confirmModalContent');
-    content.innerHTML = `
-        <div class="flex items-center justify-between mb-4">
-            <h3 class="text-lg font-bold text-[#0d131b] dark:text-white">Log Out?</h3>
-            <button onclick="closeConfirmModal()" class="text-[#4c6c9a] hover:text-[#0d131b] dark:text-slate-400 dark:hover:text-white">
-                <span class="material-symbols-outlined">close</span>
-            </button>
-        </div>
-        <p class="text-sm text-[#4c6c9a] dark:text-slate-400 mb-4">Are you sure you want to log out?</p>
-        <div class="flex gap-2">
-            <button type="button" onclick="closeConfirmModal()" class="flex-1 rounded-lg border border-[#cfd9e7] dark:border-slate-600 bg-white dark:bg-[#1a2634] text-[#0d131b] dark:text-white py-2 text-sm font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors">
-                No
-            </button>
-            <a href="logout.php" class="flex-1 rounded-lg bg-red-600 text-white py-2 text-sm font-semibold hover:bg-red-700 transition-colors text-center">
-                Yes
-            </a>
-        </div>
-    `;
-    modal.classList.remove('hidden');
-    modal.classList.add('flex');
-}
 
 // AUTOMATIC PAYMENT VERIFICATION
 // Runs automatically when page loads - no user action needed
@@ -2541,7 +2520,7 @@ function confirmLogout(event) {
         .then(data => {
             if (data.success && data.verified > 0) {
                 // Payments were verified! Reload page to show updated status
-                console.log('âœ… Auto-verified ' + data.verified + ' payment(s)');
+                console.log('✓ Auto-verified ' + data.verified + ' payment(s)');
                 setTimeout(() => window.location.reload(), 1000);
             }
         })
@@ -2654,6 +2633,7 @@ for ($i = 0; $i < 7; $i++):
 </div>
 </div>
 <?php endfor; ?>
+</div>
 </div>
 <button type="submit" class="mt-4 px-4 py-2 bg-primary text-white rounded-lg text-sm font-semibold hover:bg-blue-600 transition-colors">
 Save Schedule
@@ -2856,7 +2836,7 @@ document.addEventListener('DOMContentLoaded', function() {
 <div class="bg-white dark:bg-[#1a2634] rounded-xl shadow-xl max-w-3xl w-full p-6 max-h-[90vh] overflow-y-auto" onclick="event.stopPropagation()">
 <div class="flex items-center justify-between mb-4">
 <h3 class="text-lg font-bold text-[#0d131b] dark:text-white">Walk-In Appointment Booking</h3>
-<button type="button" onclick="closeWalkInModal(event)" class="text-[#4c6c9a] hover:text-[#0d131b] dark:text-slate-400 dark:hover:text-white">
+<button type="button" onclick="closeWalkInModal()" class="text-[#4c6c9a] hover:text-[#0d131b] dark:text-slate-400 dark:hover:text-white">
 <span class="material-symbols-outlined">close</span>
 </button>
 </div>
@@ -2979,10 +2959,6 @@ document.addEventListener('DOMContentLoaded', function() {
 <select name="dentist_id" id="walkin_dentist_id" autocomplete="off" class="w-full rounded-lg border border-[#e7ecf3] bg-white dark:bg-[#1a2634] dark:border-slate-700 text-[#0d131b] dark:text-white focus:ring-2 focus:ring-primary/20 focus:border-primary h-10 px-4">
 <option value="">Let system select dentist (recommended)</option>
 <?php 
-// DEBUG: Log what we have when rendering dropdown
-error_log("DEBUG appointments.php (render): dentists_list is " . (isset($dentists_list) ? "set with count: " . count($dentists_list) : "NOT SET"));
-
-// Debug: Check if dentists_list is set and has data
 if (isset($dentists_list) && !empty($dentists_list)): 
     foreach ($dentists_list as $dentist): 
 ?>
@@ -2990,20 +2966,15 @@ if (isset($dentists_list) && !empty($dentists_list)):
 <?php 
     endforeach; 
 else: 
-    // Debug output
-    error_log("DEBUG appointments.php (render): dentists_list is " . (isset($dentists_list) ? "set but empty (count: " . count($dentists_list) . ")" : "NOT SET"));
     // Try to fetch directly here as fallback
     try {
         $fallback_conn = getDBConnection();
         $fallback_stmt = $fallback_conn->prepare("SELECT staff_id, first_name, last_name FROM tbl_staff WHERE role IN ('Dentist', 'Admin') ORDER BY last_name, first_name");
         if ($fallback_stmt && $fallback_stmt->execute()) {
             $fallback_result = $fallback_stmt->get_result();
-            $fallback_count = 0;
             while ($fallback_row = $fallback_result->fetch_assoc()) {
-                $fallback_count++;
                 echo '<option value="' . $fallback_row['staff_id'] . '">' . htmlspecialchars('Dr. ' . $fallback_row['first_name'] . ' ' . $fallback_row['last_name']) . '</option>';
             }
-            error_log("DEBUG appointments.php (fallback): Found {$fallback_count} dentists in fallback query");
             $fallback_stmt->close();
             $fallback_conn->close();
         } else {
@@ -3023,7 +2994,7 @@ endif;
 <select name="service_id" id="walkin_service_id" required class="w-full rounded-lg border border-[#e7ecf3] bg-white dark:bg-[#1a2634] dark:border-slate-700 text-[#0d131b] dark:text-white focus:ring-2 focus:ring-primary/20 focus:border-primary h-10 px-4">
 <option value="">-- Select Service --</option>
 <?php foreach ($services as $service): ?>
-<option value="<?php echo $service['service_id']; ?>" data-price="<?php echo $service['base_price']; ?>" data-duration="<?php echo $service['default_duration_minutes']; ?>"><?php echo htmlspecialchars($service['service_name'] . ' - â‚±' . number_format($service['base_price'], 2)); ?></option>
+<option value="<?php echo $service['service_id']; ?>" data-price="<?php echo $service['base_price']; ?>" data-duration="<?php echo $service['default_duration_minutes']; ?>"><?php echo htmlspecialchars($service['service_name'] . ' - ₱' . number_format($service['base_price'], 2)); ?></option>
 <?php endforeach; ?>
 </select>
 </div>
@@ -3083,45 +3054,296 @@ for ($hour = $start_hour; $hour <= $end_hour; $hour++) {
 
 <script>
 let walkInType = '';
+window.dentistServicesData = <?php echo json_encode($dentist_services ?? []); ?>;
+window.dentistAvailabilityState = null;
+window.occupiedTimes = [];
 
-// Functions are already defined in head section, but ensure they're available here too
-if (typeof window.openWalkInModal === 'undefined') {
-    window.openWalkInModal = function() {
+function openWalkInModal() {
     const modal = document.getElementById('walkInModal');
     if (modal) {
         modal.classList.remove('hidden');
         modal.classList.add('flex');
-            if (typeof walkInType !== 'undefined') {
         walkInType = '';
-            }
-            if (typeof resetWalkInForm === 'function') {
-        resetWalkInForm();
+        if (typeof resetWalkInForm === 'function') {
+            resetWalkInForm();
+        }
     }
 }
-    };
-}
+window.openWalkInModal = openWalkInModal;
 
-if (typeof window.closeWalkInModal === 'undefined') {
-    window.closeWalkInModal = function(event) {
-        if (event) {
-            event.preventDefault();
-            event.stopPropagation();
-        }
+function closeWalkInModal(event) {
+    if (event && event.target !== event.currentTarget) return;
     const modal = document.getElementById('walkInModal');
     if (modal) {
         modal.classList.add('hidden');
         modal.classList.remove('flex');
-            if (typeof walkInType !== 'undefined') {
         walkInType = '';
-            }
-            if (typeof resetWalkInForm === 'function') {
-        resetWalkInForm();
-    }
+        if (typeof resetWalkInForm === 'function') {
+            resetWalkInForm();
         }
-    };
+    }
 }
+window.closeWalkInModal = closeWalkInModal;
 
-// setWalkInType is already defined in the head section, no need to redefine
+function setWalkInType(type) {
+    walkInType = type;
+    const regInput = document.getElementById('walkin_registration_type');
+    if (regInput) regInput.value = type;
+
+    const existingSection = document.getElementById('walkin-existing-section');
+    const newSection = document.getElementById('walkin-new-section');
+    const existingBtn = document.getElementById('walkin-existing-btn');
+    const newBtn = document.getElementById('walkin-new-btn');
+
+    const patientIdInput = document.getElementById('walkin_patient_id');
+    const newRequiredIds = ['walkin_first_name', 'walkin_last_name', 'walkin_email', 'walkin_phone', 'walkin_dob', 'walkin_gender'];
+
+    if (type === 'existing') {
+        if (existingSection) existingSection.classList.remove('hidden');
+        if (newSection) newSection.classList.add('hidden');
+        if (existingBtn) {
+            existingBtn.classList.add('border-primary', 'bg-primary/5');
+            existingBtn.classList.remove('border-[#e7ecf3]', 'dark:border-slate-700');
+        }
+        if (newBtn) {
+            newBtn.classList.remove('border-primary', 'bg-primary/5');
+            newBtn.classList.add('border-[#e7ecf3]', 'dark:border-slate-700');
+        }
+        if (patientIdInput) patientIdInput.required = true;
+        newRequiredIds.forEach(function(id) {
+            const el = document.getElementById(id);
+            if (el) el.required = false;
+        });
+    } else if (type === 'new') {
+        if (existingSection) existingSection.classList.add('hidden');
+        if (newSection) newSection.classList.remove('hidden');
+        if (newBtn) {
+            newBtn.classList.add('border-primary', 'bg-primary/5');
+            newBtn.classList.remove('border-[#e7ecf3]', 'dark:border-slate-700');
+        }
+        if (existingBtn) {
+            existingBtn.classList.remove('border-primary', 'bg-primary/5');
+            existingBtn.classList.add('border-[#e7ecf3]', 'dark:border-slate-700');
+        }
+        if (patientIdInput) patientIdInput.required = false;
+        newRequiredIds.forEach(function(id) {
+            const el = document.getElementById(id);
+            if (el) el.required = true;
+        });
+    }
+
+    if (typeof checkWalkInPrerequisites === 'function') {
+        checkWalkInPrerequisites();
+    }
+    if (typeof window.updateProceedButtonState === 'function') {
+        window.updateProceedButtonState();
+    }
+}
+window.setWalkInType = setWalkInType;
+
+function clearWalkInPatientSelection() {
+    const patientIdInput = document.getElementById('walkin_patient_id');
+    const patientSearch = document.getElementById('walkin_patient_search');
+    const selectedDiv = document.getElementById('walkin_selected_patient');
+    const resultsDiv = document.getElementById('walkin_patient_results');
+
+    if (patientIdInput) patientIdInput.value = '';
+    if (patientSearch) patientSearch.value = '';
+    if (selectedDiv) selectedDiv.classList.add('hidden');
+    if (resultsDiv) {
+        resultsDiv.classList.add('hidden');
+        resultsDiv.innerHTML = '';
+    }
+
+    if (typeof checkWalkInPrerequisites === 'function') {
+        checkWalkInPrerequisites();
+    }
+    if (typeof window.updateProceedButtonState === 'function') {
+        window.updateProceedButtonState();
+    }
+}
+window.clearWalkInPatientSelection = clearWalkInPatientSelection;
+
+function checkWalkInDentistAvailability() {
+    const dentistSelect = document.getElementById('walkin_dentist_id');
+    const dateInput = document.getElementById('walkin_scheduled_date');
+    const timeSelect = document.getElementById('walkin_scheduled_time');
+    const serviceSelect = document.getElementById('walkin_service_id');
+    const statusDiv = document.getElementById('walkinDentistAvailabilityStatus');
+
+    const dentistId = dentistSelect ? dentistSelect.value : '';
+    const dateVal = dateInput ? dateInput.value : '';
+    const timeVal = timeSelect ? timeSelect.value : '';
+    const serviceId = serviceSelect ? serviceSelect.value : '';
+
+    if (!dentistId || !dateVal || !serviceId) {
+        window.dentistAvailabilityState = null;
+        window.occupiedTimes = [];
+        if (typeof window.updateTimeOptions === 'function') {
+            window.updateTimeOptions();
+        }
+        if (statusDiv && !dentistId) {
+            statusDiv.classList.add('hidden');
+            statusDiv.innerHTML = '';
+        }
+        if (typeof window.updateProceedButtonState === 'function') {
+            window.updateProceedButtonState();
+        }
+        return;
+    }
+
+    let duration = 60;
+    if (serviceSelect && serviceSelect.selectedIndex >= 0) {
+        const opt = serviceSelect.options[serviceSelect.selectedIndex];
+        if (opt && opt.dataset && opt.dataset.duration) {
+            duration = parseInt(opt.dataset.duration, 10) || 60;
+        }
+    }
+
+    if (statusDiv) {
+        statusDiv.classList.remove('hidden');
+        statusDiv.innerHTML = '<div class="bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-3"><p class="text-sm text-blue-800 dark:text-blue-300">Checking dentist availability...</p></div>';
+    }
+
+    const params = new URLSearchParams({
+        dentist_id: dentistId,
+        date: dateVal,
+        time: timeVal,
+        duration: String(duration),
+        service_id: serviceId
+    });
+
+    fetch('check_dentist_availability.php?' + params.toString())
+        .then(function(response) { return response.json(); })
+        .then(function(data) {
+            window.dentistAvailabilityState = data;
+            window.occupiedTimes = Array.isArray(data.occupied_times) ? data.occupied_times : [];
+
+            if (timeSelect) {
+                Array.from(timeSelect.options).forEach(function(opt) {
+                    if (!opt.value) return;
+                    if (window.occupiedTimes.includes(opt.value)) {
+                        opt.disabled = true;
+                        opt.style.color = '#9ca3af';
+                    } else {
+                        opt.disabled = false;
+                        opt.style.color = '';
+                    }
+                });
+            }
+            if (typeof window.updateTimeOptions === 'function') {
+                window.updateTimeOptions();
+            }
+
+            if (statusDiv) {
+                statusDiv.classList.remove('hidden');
+                const escapeHtml = function(str) {
+                    const div = document.createElement('div');
+                    div.textContent = str || '';
+                    return div.innerHTML;
+                };
+                if (data.error) {
+                    statusDiv.innerHTML = '<div class="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg p-3"><p class="text-sm text-amber-800 dark:text-amber-300">' + escapeHtml(data.error) + '</p></div>';
+                } else if (data.available === true) {
+                    const msg = data.reason || 'Dentist is available for the selected date and time.';
+                    statusDiv.innerHTML = '<div class="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-lg p-3"><p class="text-sm font-medium text-green-800 dark:text-green-300">' + escapeHtml(msg) + '</p></div>';
+                } else if (data.available === false) {
+                    const msg = data.reason || 'Selected dentist is not available for this date/time.';
+                    statusDiv.innerHTML = '<div class="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg p-3"><p class="text-sm font-medium text-red-800 dark:text-red-300">' + escapeHtml(msg) + '</p></div>';
+                } else {
+                    const msg = data.reason || 'Select a time slot to verify availability.';
+                    statusDiv.innerHTML = '<div class="bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-3"><p class="text-sm text-blue-800 dark:text-blue-300">' + escapeHtml(msg) + '</p></div>';
+                }
+            }
+
+            if (typeof window.updateProceedButtonState === 'function') {
+                window.updateProceedButtonState();
+            }
+        })
+        .catch(function(err) {
+            console.error('Error checking dentist availability:', err);
+            window.dentistAvailabilityState = null;
+            if (statusDiv) {
+                statusDiv.classList.remove('hidden');
+                statusDiv.innerHTML = '<div class="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded-lg p-3"><p class="text-sm text-amber-800 dark:text-amber-300">Unable to check dentist availability right now. Please try again.</p></div>';
+            }
+            if (typeof window.updateProceedButtonState === 'function') {
+                window.updateProceedButtonState();
+            }
+        });
+}
+window.checkWalkInDentistAvailability = checkWalkInDentistAvailability;
+
+function proceedToWalkInPayment() {
+    const form = document.getElementById('walkInForm');
+    if (!form) return;
+
+    const regType = (document.getElementById('walkin_registration_type') || {}).value || '';
+    if (regType !== 'existing' && regType !== 'new') {
+        alert('Please select a registration type (Existing Account or New Patient).');
+        return;
+    }
+
+    if (regType === 'existing') {
+        const patientId = (document.getElementById('walkin_patient_id') || {}).value || '';
+        if (!patientId) {
+            alert('Please search and select an existing patient.');
+            return;
+        }
+    } else {
+        const firstName = ((document.getElementById('walkin_first_name') || {}).value || '').trim();
+        const lastName = ((document.getElementById('walkin_last_name') || {}).value || '').trim();
+        const email = ((document.getElementById('walkin_email') || {}).value || '').trim();
+        const phone = ((document.getElementById('walkin_phone') || {}).value || '').trim();
+        const dob = ((document.getElementById('walkin_dob') || {}).value || '').trim();
+
+        if (!firstName || !lastName || !email || !phone || !dob) {
+            alert('Please complete all required patient details (First Name, Last Name, Email, Phone, and Date of Birth).');
+            return;
+        }
+        const emailPattern = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+        if (!emailPattern.test(email)) {
+            alert('Please enter a valid email address.');
+            return;
+        }
+        const phoneDigitsOnly = phone.replace(/\D/g, '');
+        if (!/^[\d+\-() ]{7,20}$/.test(phone) || phoneDigitsOnly.length < 7 || phoneDigitsOnly.length > 20) {
+            alert('Please enter a valid phone number (7-20 digits).');
+            return;
+        }
+    }
+
+    const serviceId = (document.getElementById('walkin_service_id') || {}).value || '';
+    const scheduledDate = (document.getElementById('walkin_scheduled_date') || {}).value || '';
+    const scheduledTime = (document.getElementById('walkin_scheduled_time') || {}).value || '';
+    const dentistId = (document.getElementById('walkin_dentist_id') || {}).value || '';
+
+    if (!serviceId) {
+        alert('Please select a service.');
+        return;
+    }
+    if (!scheduledDate) {
+        alert('Please select an appointment date.');
+        return;
+    }
+    if (!scheduledTime) {
+        alert('Please select an appointment time.');
+        return;
+    }
+
+    if (window.walkinPrerequisitesBlocking) {
+        alert('This service requires prerequisites that have not been met. Please switch to a prerequisite service first.');
+        return;
+    }
+
+    if (dentistId && window.dentistAvailabilityState && window.dentistAvailabilityState.available === false) {
+        alert(window.dentistAvailabilityState.reason || 'The selected dentist is not available for the chosen date and time.');
+        return;
+    }
+
+    form.submit();
+}
+window.proceedToWalkInPayment = proceedToWalkInPayment;
 
 function resetWalkInForm() {
     // Clear patient search
@@ -3192,8 +3414,17 @@ function resetWalkInForm() {
     }
     
     // Clear availability state
-    if (window.dentistAvailabilityState) {
-        window.dentistAvailabilityState = null;
+    window.dentistAvailabilityState = null;
+    window.occupiedTimes = [];
+    const timeSelectReset = document.getElementById('walkin_scheduled_time');
+    if (timeSelectReset) {
+        Array.from(timeSelectReset.options).forEach(function(opt) {
+            if (opt.value) {
+                opt.disabled = false;
+                opt.style.color = '';
+                opt.style.display = '';
+            }
+        });
     }
     // Reset allergies container
     const allergiesContainer = document.getElementById('walkin-allergies-container');
@@ -3604,6 +3835,7 @@ document.addEventListener('DOMContentLoaded', function() {
             }
         }, 100);
     }
+    window.updateProceedButtonState = updateProceedButtonState;
     
     // Function to filter services based on selected dentist specialization
     function filterServicesByDentist() {
@@ -3716,8 +3948,6 @@ document.addEventListener('DOMContentLoaded', function() {
     const dentistSelect = document.getElementById('walkin_dentist_id');
     if (dentistSelect) {
         dentistSelect.addEventListener('change', function() {
-            updateProceedButtonState();
-            
             // Filter services based on dentist specialization
             filterServicesByDentist();
             
@@ -3726,18 +3956,20 @@ document.addEventListener('DOMContentLoaded', function() {
             
             // Clear availability state when dentist changes
             window.dentistAvailabilityState = null;
+            window.occupiedTimes = [];
+            updateTimeOptions();
             
-            // If dentist is selected, check availability if all fields are filled
+            // Re-check prerequisites in case service changed
+            checkWalkInPrerequisites();
+            
+            // If dentist is selected, check availability when date and service are chosen
             if (this.value) {
                 const dateInput = document.getElementById('walkin_scheduled_date');
-                const timeSelect = document.getElementById('walkin_scheduled_time');
                 const serviceSelect = document.getElementById('walkin_service_id');
                 
-                if (isValid && dateInput && dateInput.value && timeSelect && timeSelect.value && serviceSelect && serviceSelect.value) {
-                    // All fields filled - check availability immediately
+                if (isValid && dateInput && dateInput.value && serviceSelect && serviceSelect.value) {
                     checkWalkInDentistAvailability();
                 } else {
-                    // Show message to fill remaining fields
                     const availabilityStatus = document.getElementById('walkinDentistAvailabilityStatus');
                     if (availabilityStatus) {
                         availabilityStatus.classList.remove('hidden');
@@ -3745,7 +3977,6 @@ document.addEventListener('DOMContentLoaded', function() {
                     }
                 }
             } else {
-                // No dentist selected - clear availability status
                 const availabilityStatus = document.getElementById('walkinDentistAvailabilityStatus');
                 if (availabilityStatus) {
                     availabilityStatus.classList.add('hidden');
@@ -3753,12 +3984,9 @@ document.addEventListener('DOMContentLoaded', function() {
                 }
             }
             
-            // Update button state
             updateProceedButtonState();
         });
     }
-    
-    // checkWalkInDentistAvailability is already defined in the head section, no need to redefine
     
     if (serviceSelect) {
         serviceSelect.addEventListener('change', function() {
@@ -3770,7 +3998,6 @@ document.addEventListener('DOMContentLoaded', function() {
             if (dentistSelect && dentistSelect.value) {
                 validateDentistServiceCompatibility();
             } else {
-                // Clear any previous compatibility errors if no dentist selected
                 const availabilityStatus = document.getElementById('walkinDentistAvailabilityStatus');
                 if (availabilityStatus) {
                     const currentHTML = availabilityStatus.innerHTML;
@@ -3785,11 +4012,9 @@ document.addEventListener('DOMContentLoaded', function() {
             checkWalkInPrerequisites();
             updateProceedButtonState();
             
-            // If dentist, date, and time are selected, check availability
+            // If dentist, date, and service are selected, check availability
             const dateInput = document.getElementById('walkin_scheduled_date');
-            const timeSelect = document.getElementById('walkin_scheduled_time');
-            
-            if (dentistSelect && dentistSelect.value && dateInput && dateInput.value && timeSelect && timeSelect.value && this.value) {
+            if (dentistSelect && dentistSelect.value && dateInput && dateInput.value && this.value) {
                 checkWalkInDentistAvailability();
             }
         });
@@ -3862,15 +4087,102 @@ document.addEventListener('DOMContentLoaded', function() {
             });
         }
     }
+    window.updateTimeOptions = updateTimeOptions;
     
+    // Debounced patient typeahead on #walkin_patient_search
+    const patientSearchInput = document.getElementById('walkin_patient_search');
+    const patientResultsDiv = document.getElementById('walkin_patient_results');
+    const selectedPatientDiv = document.getElementById('walkin_selected_patient');
+    const selectedPatientNameEl = document.getElementById('walkin_selected_patient_name');
+    const selectedPatientEmailEl = document.getElementById('walkin_selected_patient_email');
+    let walkinSearchTimer = null;
+
+    if (patientSearchInput && patientResultsDiv) {
+        patientSearchInput.addEventListener('input', function() {
+            const q = this.value.trim();
+            if (walkinSearchTimer) clearTimeout(walkinSearchTimer);
+
+            if (q.length < 2) {
+                patientResultsDiv.classList.add('hidden');
+                patientResultsDiv.innerHTML = '';
+                return;
+            }
+
+            walkinSearchTimer = setTimeout(function() {
+                fetch('appointments.php?action=search_patients&query=' + encodeURIComponent(q))
+                    .then(function(r) { return r.json(); })
+                    .then(function(data) {
+                        const patients = Array.isArray(data.patients) ? data.patients : [];
+                        patientResultsDiv.innerHTML = '';
+                        if (patients.length === 0) {
+                            const emptyDiv = document.createElement('div');
+                            emptyDiv.className = 'px-4 py-3 text-sm text-[#4c6c9a] dark:text-slate-400';
+                            emptyDiv.textContent = 'No matching patients found.';
+                            patientResultsDiv.appendChild(emptyDiv);
+                        } else {
+                            patients.forEach(function(p) {
+                                const fullName = ((p.first_name || '') + ' ' + (p.last_name || '')).trim();
+                                const item = document.createElement('button');
+                                item.type = 'button';
+                                item.className = 'w-full text-left px-4 py-2.5 hover:bg-slate-100 dark:hover:bg-slate-700 border-b last:border-b-0 border-[#e7ecf3] dark:border-slate-700 transition-colors';
+
+                                const nameEl = document.createElement('p');
+                                nameEl.className = 'text-sm font-semibold text-[#0d131b] dark:text-white';
+                                nameEl.textContent = fullName;
+
+                                const metaEl = document.createElement('p');
+                                metaEl.className = 'text-xs text-[#4c6c9a] dark:text-slate-400';
+                                metaEl.textContent = [p.email, p.primary_phone].filter(Boolean).join(' • ');
+
+                                item.appendChild(nameEl);
+                                item.appendChild(metaEl);
+
+                                item.addEventListener('click', function() {
+                                    if (patientSelect) patientSelect.value = p.patient_id;
+                                    patientSearchInput.value = fullName;
+                                    if (selectedPatientNameEl) selectedPatientNameEl.textContent = fullName;
+                                    if (selectedPatientEmailEl) selectedPatientEmailEl.textContent = [p.email, p.primary_phone].filter(Boolean).join(' • ');
+                                    if (selectedPatientDiv) selectedPatientDiv.classList.remove('hidden');
+                                    patientResultsDiv.classList.add('hidden');
+                                    patientResultsDiv.innerHTML = '';
+                                    checkWalkInPrerequisites();
+                                    updateProceedButtonState();
+                                });
+
+                                patientResultsDiv.appendChild(item);
+                            });
+                        }
+                        patientResultsDiv.classList.remove('hidden');
+                    })
+                    .catch(function(err) {
+                        console.error('Patient search error:', err);
+                        patientResultsDiv.classList.add('hidden');
+                    });
+            }, 250);
+        });
+
+        document.addEventListener('click', function(e) {
+            if (!patientSearchInput.contains(e.target) && !patientResultsDiv.contains(e.target)) {
+                patientResultsDiv.classList.add('hidden');
+            }
+        });
+    }
+
+    // Re-evaluate button state when typing new-patient fields
+    ['walkin_first_name', 'walkin_last_name', 'walkin_email', 'walkin_phone', 'walkin_dob'].forEach(function(id) {
+        const el = document.getElementById(id);
+        if (el) {
+            el.addEventListener('input', updateProceedButtonState);
+            el.addEventListener('change', updateProceedButtonState);
+        }
+    });
+
     if (dateInput) {
         dateInput.addEventListener('change', function() {
             updateTimeOptions();
             updateProceedButtonState();
-            // Check availability when date changes (if dentist and time are selected)
             const dentistSelect = document.getElementById('walkin_dentist_id');
-            const timeSelect = document.getElementById('walkin_scheduled_time');
-            if (dentistSelect && dentistSelect.value && timeSelect && timeSelect.value) {
+            if (dentistSelect && dentistSelect.value && serviceSelect && serviceSelect.value) {
                 checkWalkInDentistAvailability();
             }
         });
@@ -3907,6 +4219,9 @@ document.addEventListener('DOMContentLoaded', function() {
 // Check if payment modal should be shown
 $walkin_payment_required = isset($_GET['walkin_payment']) && isset($_SESSION['walkin_pending_appointment']);
 $walkin_pending_appointment = $_SESSION['walkin_pending_appointment'] ?? null;
+if ($walkin_payment_required && $walkin_pending_appointment && empty($_SESSION['downpayment_csrf_token'])) {
+    $_SESSION['downpayment_csrf_token'] = bin2hex(random_bytes(32));
+}
 ?>
 
 <?php if ($walkin_payment_required && $walkin_pending_appointment): ?>
@@ -3922,7 +4237,7 @@ $walkin_pending_appointment = $_SESSION['walkin_pending_appointment'] ?? null;
 
 <div class="mb-4">
 <p class="text-sm text-[#4c6c9a] dark:text-slate-400 mb-4">
-To confirm the walk-in appointment, please process the downpayment of <strong class="text-primary">â‚±<?php echo number_format($walkin_pending_appointment['downpayment_amount'], 2); ?></strong> (35% of total service price).
+To confirm the walk-in appointment, please process the downpayment of <strong class="text-primary">₱<?php echo number_format($walkin_pending_appointment['downpayment_amount'], 2); ?></strong> (35% of total service price).
 </p>
 
 <div class="bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-3 mb-4">
@@ -3939,11 +4254,11 @@ To confirm the walk-in appointment, please process the downpayment of <strong cl
 </div>
 <div class="flex justify-between">
 <span class="text-[#4c6c9a] dark:text-slate-400">Total Price:</span>
-<span class="font-medium text-[#0d131b] dark:text-white">â‚±<?php echo number_format($walkin_pending_appointment['service_price'], 2); ?></span>
+<span class="font-medium text-[#0d131b] dark:text-white">₱<?php echo number_format($walkin_pending_appointment['service_price'], 2); ?></span>
 </div>
 <div class="flex justify-between border-t border-[#e7ecf3] dark:border-slate-700 pt-2">
 <span class="text-[#4c6c9a] dark:text-slate-400">Downpayment (35%):</span>
-<span class="font-bold text-primary text-lg">â‚±<?php echo number_format($walkin_pending_appointment['downpayment_amount'], 2); ?></span>
+<span class="font-bold text-primary text-lg">₱<?php echo number_format($walkin_pending_appointment['downpayment_amount'], 2); ?></span>
 </div>
 </div>
 </div>
@@ -3962,7 +4277,7 @@ To confirm the walk-in appointment, please process the downpayment of <strong cl
 <input type="radio" name="walkin_payment_method" value="PayMongo" id="walkin_payment_paymongo" class="peer sr-only"/>
 <div class="flex flex-col items-center justify-center p-4 rounded-xl border-2 border-[#e7ecf3] dark:border-slate-600 bg-slate-50 dark:bg-slate-800 peer-checked:border-primary peer-checked:bg-primary/5 transition-all hover:bg-slate-100 dark:hover:bg-slate-700">
 <span class="material-symbols-outlined text-2xl mb-2 text-[#4c6c9a] peer-checked:text-primary">account_balance_wallet</span>
-<span class="font-medium text-sm text-[#0d131b] dark:text-white peer-checked:text-primary">PayMongo</span>
+<span class="font-medium text-sm text-center text-[#0d131b] dark:text-white peer-checked:text-primary"><?php echo e(paymentModeLabel()); ?></span>
 </div>
 </label>
 </div>
@@ -3986,7 +4301,7 @@ To confirm the walk-in appointment, please process the downpayment of <strong cl
 <div class="p-4 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg">
 <p class="text-sm text-blue-700 dark:text-blue-400 flex items-start gap-2">
 <span class="material-symbols-outlined text-base mt-0.5">info</span>
-<span>Clicking "Process Payment" will redirect to PayMongo checkout page.</span>
+<span><?php echo isDemoPaymentMode() ? 'Demo mode is active: clicking "Process Payment" will open the simulated checkout page (no real charge).' : 'Clicking "Process Payment" will redirect to PayMongo checkout page.'; ?></span>
 </p>
 </div>
 </div>
@@ -3994,10 +4309,11 @@ To confirm the walk-in appointment, please process the downpayment of <strong cl
 
 <form method="POST" action="" id="walkinPaymentForm">
 <input type="hidden" name="action" value="process_walkin_cash">
-<input type="hidden" name="appointment_id" value="<?php echo $walkin_pending_appointment['appointment_id']; ?>">
-<input type="hidden" name="amount" value="<?php echo $walkin_pending_appointment['downpayment_amount']; ?>">
-<input type="hidden" name="downpayment_amount" value="<?php echo $walkin_pending_appointment['downpayment_amount']; ?>">
+<input type="hidden" name="appointment_id" value="<?php echo (int)$walkin_pending_appointment['appointment_id']; ?>">
+<input type="hidden" name="amount" value="<?php echo number_format((float)$walkin_pending_appointment['downpayment_amount'], 2, '.', ''); ?>">
+<input type="hidden" name="downpayment_amount" value="<?php echo number_format((float)$walkin_pending_appointment['downpayment_amount'], 2, '.', ''); ?>">
 <input type="hidden" name="amount_received" id="walkinFormAmountReceived" value="">
+<input type="hidden" name="csrf_token" value="<?php echo e($_SESSION['downpayment_csrf_token']); ?>">
 
 <div class="flex gap-3">
 <button type="button" onclick="closeWalkInPaymentModal()" class="flex-1 rounded-lg border border-[#cfd9e7] dark:border-slate-600 bg-white dark:bg-[#1a2634] text-[#0d131b] dark:text-white py-2 text-sm font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors">
@@ -4167,17 +4483,5 @@ function closeWalkInPaymentModal() {
 </script>
 <?php endif; ?>
 
-<!-- Prerequisite Warning for Walk-In -->
-<div id="walkin-prerequisite-blocking" class="hidden mb-4 p-4 bg-red-50 dark:bg-red-900/20 border-2 border-red-300 dark:border-red-700 rounded-lg">
-<div class="flex items-start gap-3">
-<span class="material-symbols-outlined text-red-600 dark:text-red-400 text-xl">warning</span>
-<div class="flex-1">
-<p class="text-sm font-semibold text-red-800 dark:text-red-300 mb-1">Prerequisite Required</p>
-<p class="text-xs text-red-700 dark:text-red-400 mb-3" id="walkin-prerequisite-message"></p>
-</div>
-</div>
-</div>
-
-
 <?php endif; // close if-admin-receptionist walk-in block ?>
-<?php $extra_scripts = ob_get_clean(); include ROOT_PATH . '/views/layout/footer.php'; ?>
+<?php layout_end(ob_get_clean()); ?>

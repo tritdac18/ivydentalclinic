@@ -91,18 +91,43 @@ try {
     $client->setAuthConfig(GMAIL_CREDENTIALS_PATH);
     $client->addScope(GMAIL_SCOPE);
     $client->setRedirectUri(GMAIL_REDIRECT_URI);
-    
-    // Check if we already have a valid token
-    if (file_exists(GMAIL_TOKEN_PATH)) {
+    // Request offline access + consent so Google always issues a long-lived refresh_token
+    $client->setAccessType('offline');
+    $client->setPrompt('select_account consent');
+    $client->setIncludeGrantedScopes(true);
+
+    $forceReauth = isset($_GET['force']) && $_GET['force'] === '1';
+
+    // Check if we already have a valid token (unless ?force=1)
+    if (!$forceReauth && file_exists(GMAIL_TOKEN_PATH)) {
         $accessToken = json_decode(file_get_contents(GMAIL_TOKEN_PATH), true);
-        $client->setAccessToken($accessToken);
-        
-        if (!$client->isAccessTokenExpired()) {
-            echo '<h1>✅ Gmail API Already Authorized!</h1>';
-            echo '<p>Your Gmail API is already set up and ready to use.</p>';
-            echo '<p>Token expires: ' . date('Y-m-d H:i:s', $accessToken['created'] + $accessToken['expires_in']) . '</p>';
-            echo '<p><a href="../../register.php">Go to Registration</a></p>';
-            exit;
+        if (is_array($accessToken)) {
+            $client->setAccessToken($accessToken);
+
+            // Attempt silent refresh if expired and refresh_token exists
+            if ($client->isAccessTokenExpired() && $client->getRefreshToken()) {
+                $existingRefresh = $client->getRefreshToken();
+                $newToken = $client->fetchAccessTokenWithRefreshToken($existingRefresh);
+                if (!isset($newToken['error'])) {
+                    if (empty($newToken['refresh_token'])) {
+                        $newToken['refresh_token'] = $existingRefresh;
+                    }
+                    file_put_contents(GMAIL_TOKEN_PATH, json_encode($newToken));
+                    $accessToken = $newToken;
+                }
+            }
+
+            if (!$client->isAccessTokenExpired()) {
+                $hasRefresh = !empty($accessToken['refresh_token']);
+                echo '<h1>✅ Gmail API Already Authorized!</h1>';
+                echo '<p>Your Gmail API is already set up and ready to use.</p>';
+                if (isset($accessToken['created'], $accessToken['expires_in'])) {
+                    echo '<p>Access token expires: ' . date('Y-m-d H:i:s', $accessToken['created'] + $accessToken['expires_in']) . '</p>';
+                }
+                echo '<p>Refresh token present: <strong>' . ($hasRefresh ? 'Yes (auto-refresh enabled)' : 'No — click Re-authorize below so tokens do not expire every hour!') . '</strong></p>';
+                echo '<p><a href="setup.php?force=1">Re-authorize Gmail API</a> | <a href="../../register.php">Go to Registration</a></p>';
+                exit;
+            }
         }
     }
     

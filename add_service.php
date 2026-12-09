@@ -1,4 +1,4 @@
-﻿<?php
+<?php
 // Start output buffering to prevent any output before headers
 ob_start();
 
@@ -420,11 +420,7 @@ include ROOT_PATH . '/views/layout/header.php';
 <div class="flex min-h-screen">
     <?php include ROOT_PATH . '/views/layout/sidebar_staff.php'; ?>
     <div class="flex-1 flex flex-col lg:ml-64">
-        <?php include ROOT_PATH . 
-'
-/views/layout/topbar.php
-'
-; ?>
+        <?php include ROOT_PATH . '/views/layout/topbar.php'; ?>
 <main class="flex-grow w-full max-w-7xl mx-auto px-4 md:px-8 py-8">
 <?php if (!empty($success)): ?>
 <div class="max-w-6xl mx-auto mb-4">
@@ -464,7 +460,7 @@ include ROOT_PATH . '/views/layout/header.php';
 <?php foreach ($all_services as $service): ?>
 <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/50">
 <td class="py-3 px-4 font-medium text-slate-900 dark:text-white"><?php echo htmlspecialchars($service['service_name']); ?></td>
-<td class="py-3 px-4 text-slate-700 dark:text-slate-300">â‚±<?php echo number_format($service['base_price'], 2); ?></td>
+<td class="py-3 px-4 text-slate-700 dark:text-slate-300">&#8369;<?php echo number_format($service['base_price'], 2); ?></td>
 <td class="py-3 px-4 text-slate-700 dark:text-slate-300"><?php echo $service['default_duration_minutes']; ?> min</td>
 <td class="py-3 px-4 text-center">
 <?php if ($service['is_active']): ?>
@@ -517,7 +513,7 @@ Back to Service List
 </div>
 <div class="grid grid-cols-1 sm:grid-cols-2 gap-6">
 <div>
-<label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-2">Base Price (â‚±)</label>
+<label class="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-2">Base Price (&#8369;)</label>
 <input type="number" step="0.01" min="0" name="base_price" value="<?php echo htmlspecialchars($editing_service ? $editing_service['base_price'] : ($_POST['base_price'] ?? '')); ?>" required class="w-full rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-900 dark:text-white px-4 py-2 text-sm focus:border-primary focus:ring-2 focus:ring-primary/20" placeholder="0.00" />
 </div>
 <div>

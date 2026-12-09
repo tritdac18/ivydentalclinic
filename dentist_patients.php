@@ -1,4 +1,4 @@
-﻿<?php
+<?php
 require_once 'config/db.php';
 require_once 'config/security.php';
 
@@ -76,25 +76,9 @@ try {
 }
 ?>
 <?php
-$page_title = 'My Patients';
-$user_name  = $user_name;
-include ROOT_PATH . '/views/layout/header.php';
+layout_begin(['title' => 'My Patients']);
+layout_page_heading('My Patients', 'Patients assigned to you');
 ?>
-<div class="flex min-h-screen">
-    <?php include ROOT_PATH . '/views/layout/sidebar_staff.php'; ?>
-    <div class="flex-1 flex flex-col lg:ml-64">
-        <?php include ROOT_PATH . 
-'
-/views/layout/topbar.php
-'
-; ?>
-<main class="flex-grow w-full max-w-7xl mx-auto px-4 md:px-8 py-8">
-<div class="max-w-7xl mx-auto">
-<div class="mb-6">
-<h2 class="text-2xl font-bold text-[#0d131b] dark:text-white">My Patients</h2>
-<p class="text-sm text-[#4c6c9a] dark:text-slate-400 mt-1">Patients assigned to you</p>
-</div>
-
 <?php if (empty($patients)): ?>
 <div class="rounded-xl border border-[#e7ecf3] bg-white dark:bg-[#1a2634] dark:border-slate-700 shadow-sm p-8 text-center">
 <p class="text-[#4c6c9a] dark:text-slate-400">No patients assigned yet.</p>
@@ -159,9 +143,4 @@ View Files
 </div>
 </div>
 <?php endif; ?>
-</div>
-</main>
-        </main><!-- /.main -->
-    </div><!-- /flex-1 -->
-</div><!-- /flex min-h-screen -->
-<?php include ROOT_PATH . '/views/layout/footer.php'; ?>
+<?php layout_end(); ?>

@@ -1,4 +1,4 @@
-﻿<?php
+<?php
 require_once 'config/db.php';
 require_once 'config/security.php';
 
@@ -73,21 +73,6 @@ $user_id = $user_type === 'patient' ? $user_info['patient_id'] : $user_info['sta
 if ($user_type === 'staff' && ($user_role === 'Manager' || $user_role === 'Admin' || $user_role === 'Dentist')) {
     header("Location: admin_dashboard.php");
     exit();
-}
-
-// Portal label for sidebar (defensive: in case a staff user ever hits this page)
-if ($user_type === 'staff') {
-    if ($user_role === 'Dentist') {
-        $portal_label = 'Dentist Portal';
-    } elseif ($user_role === 'Manager') {
-        $portal_label = 'Manager Portal';
-    } elseif ($user_role === 'Admin') {
-        $portal_label = 'Admin Portal';
-    } else {
-        $portal_label = 'Staff Portal';
-    }
-} else {
-    $portal_label = 'Patient Portal';
 }
 
 // Fetch upcoming appointments for the logged-in patient
@@ -556,15 +541,9 @@ if ($user_type === 'patient' && isset($user_info['patient_id'])) {
 }
 ?>
 <?php
-$page_title = 'Patient Dashboard';
-include ROOT_PATH . '/views/layout/header.php';
+layout_begin(['title' => 'Patient Dashboard']);
 ?>
-<div class="flex min-h-screen">
-    <?php include ROOT_PATH . '/views/layout/sidebar_patient.php'; ?>
-    <div class="flex-1 flex flex-col lg:ml-64">
-        <?php include ROOT_PATH . '/views/layout/topbar.php'; ?>
-<main class="flex-grow w-full max-w-7xl mx-auto px-4 md:px-8 py-8">
-<div class="max-w-6xl mx-auto flex flex-col gap-8">
+<div class="flex flex-col gap-8">
 <?php
 if (isset($_SESSION['booking_success'])) {
     echo '<div class="bg-green-50 border border-green-200 text-green-700 px-4 py-3 rounded-lg dark:bg-green-900/20 dark:border-green-800 dark:text-green-400">';
@@ -575,8 +554,8 @@ if (isset($_SESSION['booking_success'])) {
 ?>
 <div class="flex flex-col md:flex-row justify-between items-start md:items-end gap-4">
 <div>
-<h1 class="text-3xl font-bold text-slate-900 dark:text-white tracking-tight">Welcome back, <?php echo htmlspecialchars($user_first_name); ?> ðŸ‘‹</h1>
-<p class="text-slate-500 mt-2 dark:text-slate-400">Manage your profile, view appointments, and access your dashboard.</p>
+<h1 class="text-2xl md:text-3xl font-black tracking-tight text-[#0d131b] dark:text-white">Welcome back, <?php echo htmlspecialchars($user_first_name); ?> 👋</h1>
+<p class="text-[#4c6c9a] mt-1 dark:text-slate-400">Manage your profile, view appointments, and access your dashboard.</p>
 </div>
 <div class="flex gap-3">
 <a class="flex items-center gap-2 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900 font-semibold transition-colors px-4 py-2 rounded-lg shadow-sm border border-slate-200 dark:bg-[#1c2430] dark:border-gray-700 dark:text-slate-300 dark:hover:text-white" href="profile.php">
@@ -677,7 +656,7 @@ if ($appointment_error && isset($_GET['debug'])) {
 <div class="flex flex-col">
 <span class="text-sm font-medium text-slate-900 dark:text-white"><?php echo htmlspecialchars($appointment['service_name'] ?? 'N/A'); ?></span>
 <?php if (isset($appointment['price']) && $appointment['price'] > 0): ?>
-<span class="text-xs text-slate-500 dark:text-slate-400">â‚±<?php echo number_format($appointment['price'], 2); ?></span>
+<span class="text-xs text-slate-500 dark:text-slate-400">₱<?php echo number_format($appointment['price'], 2); ?></span>
 <?php endif; ?>
 </div>
 </td>
@@ -739,10 +718,10 @@ Paid Invoices
 <div class="flex justify-between items-start">
 <div class="flex-1">
 <p class="text-sm font-semibold text-slate-900 dark:text-white"><?php echo htmlspecialchars($invoice_id_display); ?></p>
-<p class="text-xs text-slate-500 dark:text-slate-400 mt-1"><?php echo htmlspecialchars($invoice['service_name'] ?? 'Appointment'); ?> â€¢ <?php echo htmlspecialchars($invoice_date); ?></p>
+<p class="text-xs text-slate-500 dark:text-slate-400 mt-1"><?php echo htmlspecialchars($invoice['service_name'] ?? 'Appointment'); ?> • <?php echo htmlspecialchars($invoice_date); ?></p>
 </div>
 <div class="text-right">
-<p class="text-sm font-bold text-slate-900 dark:text-white">â‚±<?php echo number_format($invoice['total_amount'], 2); ?></p>
+<p class="text-sm font-bold text-slate-900 dark:text-white">₱<?php echo number_format($invoice['total_amount'], 2); ?></p>
 <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400 mt-1">
 <?php echo htmlspecialchars($invoice['payment_status']); ?>
 </span>
@@ -772,10 +751,10 @@ Paid Invoices
 <div class="flex justify-between items-start">
 <div class="flex-1">
 <p class="text-sm font-semibold text-slate-900 dark:text-white"><?php echo htmlspecialchars($invoice_id_display); ?></p>
-<p class="text-xs text-slate-500 dark:text-slate-400 mt-1"><?php echo htmlspecialchars($invoice['service_name'] ?? 'Appointment'); ?> â€¢ <?php echo htmlspecialchars($invoice_date); ?></p>
+<p class="text-xs text-slate-500 dark:text-slate-400 mt-1"><?php echo htmlspecialchars($invoice['service_name'] ?? 'Appointment'); ?> • <?php echo htmlspecialchars($invoice_date); ?></p>
 </div>
 <div class="text-right">
-<p class="text-sm font-bold text-slate-900 dark:text-white">â‚±<?php echo number_format($invoice['total_amount'], 2); ?></p>
+<p class="text-sm font-bold text-slate-900 dark:text-white">₱<?php echo number_format($invoice['total_amount'], 2); ?></p>
 <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-emerald-100 text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-400 mt-1">
 <?php echo htmlspecialchars($invoice['payment_status']); ?>
 </span>
@@ -981,19 +960,6 @@ Please schedule your next appointment soon.
 </div>
 </div>
 <?php endif; ?>
-</main>
-        </main><!-- /.main -->
-    </div><!-- /flex-1 -->
-</div><!-- /flex min-h-screen -->
-<?php ob_start(); ?>
-
-<!-- Confirmation Modal for Logout -->
-<div id="confirmModal" class="fixed inset-0 bg-black/50 z-50 hidden items-center justify-center p-4" onclick="closeConfirmModal(event)">
-<div class="bg-white dark:bg-[#1a2634] rounded-xl shadow-xl max-w-md w-full p-6" onclick="event.stopPropagation()">
-<div id="confirmModalContent">
-<!-- Content will be populated by JavaScript -->
-</div>
-</div>
 </div>
 
 <!-- Invoice Details Modal -->
@@ -1005,48 +971,11 @@ Please schedule your next appointment soon.
 </div>
 </div>
 
-
+<?php ob_start(); ?>
 <script>
-function closeConfirmModal(event) {
-    if (event && event.target !== event.currentTarget) return;
-    const modal = document.getElementById('confirmModal');
-    if (modal) {
-        modal.classList.add('hidden');
-        modal.classList.remove('flex');
-    }
-}
-
-function confirmLogout(event) {
-    event.preventDefault();
-    const modal = document.getElementById('confirmModal');
-    const content = document.getElementById('confirmModalContent');
-    if (modal && content) {
-        content.innerHTML = `
-            <div class="flex items-center justify-between mb-4">
-                <h3 class="text-lg font-bold text-[#0d131b] dark:text-white">Log Out?</h3>
-                <button onclick="closeConfirmModal()" class="text-[#4c6c9a] hover:text-[#0d131b] dark:text-slate-400 dark:hover:text-white">
-                    <span class="material-symbols-outlined">close</span>
-                </button>
-            </div>
-            <p class="text-sm text-[#4c6c9a] dark:text-slate-400 mb-4">Are you sure you want to log out?</p>
-            <div class="flex gap-2">
-                <button type="button" onclick="closeConfirmModal()" class="flex-1 rounded-lg border border-[#cfd9e7] dark:border-slate-600 bg-white dark:bg-[#1a2634] text-[#0d131b] dark:text-white py-2 text-sm font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors">
-                    No
-                </button>
-                <a href="logout.php" class="flex-1 rounded-lg bg-red-600 text-white py-2 text-sm font-semibold hover:bg-red-700 transition-colors text-center">
-                    Yes
-                </a>
-            </div>
-        `;
-        modal.classList.remove('hidden');
-        modal.classList.add('flex');
-    }
-}
-
 // Close modal on Escape key
 document.addEventListener('keydown', function(e) {
     if (e.key === 'Escape') {
-        closeConfirmModal();
         closeInvoiceModal();
     }
 });
@@ -1176,28 +1105,40 @@ async function viewInvoiceDetails(invoice) {
                             return `
                                 <div class="p-4 bg-slate-50 dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-700">
                                     <div class="space-y-2">
+                                        ${payment.payment_type ? `
+                                        <div class="flex justify-between items-center">
+                                            <span class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">Payment Type</span>
+                                            <span class="text-xs font-semibold px-2 py-0.5 rounded bg-primary/10 text-primary">${payment.payment_type}</span>
+                                        </div>
+                                        ` : ''}
                                         <div class="flex justify-between items-center">
                                             <span class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">Payment Method</span>
                                             <span class="text-sm font-semibold text-slate-900 dark:text-white">${paymentMethod}</span>
                                         </div>
                                         <div class="flex justify-between items-center">
                                             <span class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">Amount Paid</span>
-                                            <span class="text-sm font-bold text-slate-900 dark:text-white">â‚±${parseFloat(payment.amount).toFixed(2)}</span>
+                                            <span class="text-sm font-bold text-slate-900 dark:text-white">₱${parseFloat(payment.amount).toFixed(2)}</span>
                                         </div>
+                                        ${parseFloat(payment.discount_amount || 0) > 0 ? `
+                                        <div class="flex justify-between items-center">
+                                            <span class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">Discount Applied</span>
+                                            <span class="text-sm font-medium text-green-600 dark:text-green-400">-₱${parseFloat(payment.discount_amount).toFixed(2)}</span>
+                                        </div>
+                                        ` : ''}
                                         ${isCash ? `
                                         <div class="flex justify-between items-center pt-2 border-t border-slate-200 dark:border-slate-700">
                                             <span class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">Amount Received</span>
-                                            <span class="text-sm font-medium text-slate-900 dark:text-white">â‚±${parseFloat(payment.amount).toFixed(2)}</span>
+                                            <span class="text-sm font-medium text-slate-900 dark:text-white">₱${parseFloat(payment.amount).toFixed(2)}</span>
                                         </div>
                                         <div class="flex justify-between items-center">
                                             <span class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">Change</span>
-                                            <span class="text-sm font-medium text-green-600 dark:text-green-400">â‚±0.00</span>
+                                            <span class="text-sm font-medium text-green-600 dark:text-green-400">₱0.00</span>
                                         </div>
                                         ` : ''}
                                         <div class="pt-2 border-t border-slate-200 dark:border-slate-700">
                                             <p class="text-xs text-slate-500 dark:text-slate-400">${payment_date}</p>
                                             ${payment.processor_name ? `<p class="text-xs text-slate-500 dark:text-slate-400 mt-1">Processor: ${payment.processor_name}</p>` : ''}
-                                            ${payment.external_txn_id ? `<p class="text-xs text-slate-500 dark:text-slate-400 mt-1">Transaction ID: ${payment.external_txn_id}</p>` : ''}
+                                            ${(payment.transaction_id || payment.external_txn_id) ? `<p class="text-xs text-slate-500 dark:text-slate-400 mt-1">Transaction ID: ${payment.transaction_id || payment.external_txn_id}</p>` : ''}
                                             ${payment.staff_first_name ? `<p class="text-xs text-slate-500 dark:text-slate-400 mt-1">Processed by: ${payment.staff_first_name} ${payment.staff_last_name || ''}</p>` : ''}
                                         </div>
                                     </div>
@@ -1238,16 +1179,16 @@ async function viewInvoiceDetails(invoice) {
                 ${invoice.service_price && parseFloat(invoice.total_amount) > parseFloat(invoice.service_price) ? `
                 <div>
                     <p class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">Service Price</p>
-                    <p class="text-sm text-slate-900 dark:text-white">â‚±${parseFloat(invoice.service_price).toFixed(2)}</p>
+                    <p class="text-sm text-slate-900 dark:text-white">₱${parseFloat(invoice.service_price).toFixed(2)}</p>
                 </div>
                 <div>
                     <p class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">Additional Charges</p>
-                    <p class="text-sm text-slate-900 dark:text-white">â‚±${(parseFloat(invoice.total_amount) - parseFloat(invoice.service_price)).toFixed(2)}</p>
+                    <p class="text-sm text-slate-900 dark:text-white">₱${(parseFloat(invoice.total_amount) - parseFloat(invoice.service_price)).toFixed(2)}</p>
                 </div>
                 ` : ''}
                 <div>
                     <p class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">Total Amount</p>
-                    <p class="text-lg font-bold text-slate-900 dark:text-white">â‚±${parseFloat(invoice.total_amount).toFixed(2)}</p>
+                    <p class="text-lg font-bold text-slate-900 dark:text-white">₱${parseFloat(invoice.total_amount).toFixed(2)}</p>
                 </div>
                 <div>
                     <p class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1">Payment Status</p>
@@ -1292,11 +1233,13 @@ async function viewInvoiceDetails(invoice) {
         .then(response => response.json())
         .then(data => {
             if (data.success && data.verified > 0) {
-                console.log('âœ… Auto-verified ' + data.verified + ' payment(s)');
+                console.log('✅ Auto-verified ' + data.verified + ' payment(s)');
                 setTimeout(() => window.location.reload(), 1000);
             }
         })
         .catch(error => {
             console.log('Payment verification check completed');
         });
-<?php $extra_scripts = ob_get_clean(); include ROOT_PATH . '/views/layout/footer.php'; ?>
+})();
+</script>
+<?php layout_end(ob_get_clean()); ?>

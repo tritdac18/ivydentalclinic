@@ -3,7 +3,15 @@
     "description": "Ivy Dental Clinic - Gmail API Integration",
     "type": "project",
     "require": {
-        "php": ">=7.4",
+        "php": ">=8.0",
         "google/apiclient": "^2.19"
+    },
+    "scripts": {
+        "pre-autoload-dump": "Google\\Task\\Composer::cleanup"
+    },
+    "extra": {
+        "google/apiclient-services": [
+            "Gmail"
+        ]
     }
 }

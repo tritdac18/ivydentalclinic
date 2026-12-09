@@ -205,9 +205,9 @@
 <a href="register.php" class="h-12 px-8 rounded-lg bg-white text-primary font-bold hover:bg-slate-50 transition-colors shadow-lg flex items-center justify-center">
                         Book Appointment Now
                     </a>
-<button class="h-12 px-8 rounded-lg bg-blue-800/40 text-white font-semibold hover:bg-blue-800/60 transition-colors backdrop-blur-sm border border-blue-400/30 flex items-center justify-center">
+<a href="#contact" class="h-12 px-8 rounded-lg bg-blue-800/40 text-white font-semibold hover:bg-blue-800/60 transition-colors backdrop-blur-sm border border-blue-400/30 flex items-center justify-center">
                         Contact Us
-                    </button>
+                    </a>
 </div>
 </div>
 </section>

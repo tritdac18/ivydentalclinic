@@ -1,4 +1,4 @@
-﻿<?php
+<?php
 require_once 'config/db.php';
 require_once 'config/security.php';
 
@@ -171,16 +171,9 @@ try {
 
 // Check for success message
 $success_message = isset($_GET['success']) ? "File uploaded successfully!" : '';
+layout_begin(['title' => 'Upload Patient Files', 'width' => 'narrow']);
+layout_page_heading('Upload Patient Files', 'Upload documents and medical files to your assigned patient records.');
 ?>
-<?php
-$page_title = 'Upload Patient Files';
-include ROOT_PATH . '/views/layout/header.php';
-?>
-<div class="flex min-h-screen">
-    <?php include ROOT_PATH . '/views/layout/sidebar_staff.php'; ?>
-    <div class="flex-1 flex flex-col lg:ml-64">
-        <?php include ROOT_PATH . '/views/layout/topbar.php'; ?>
-<main class="flex-grow w-full max-w-4xl mx-auto px-4 md:px-8 py-8">
 <?php if ($success_message): ?>
 <div class="bg-green-50 border border-green-200 text-green-700 px-4 py-3 rounded-lg dark:bg-green-900/20 dark:border-green-800 dark:text-green-400 mb-4">
 <p class="text-sm font-medium"><?php echo htmlspecialchars($success_message); ?></p>
@@ -240,56 +233,4 @@ Upload File
 </div>
 </form>
 </div>
-</main>
-        </main><!-- /.main -->
-    </div><!-- /flex-1 -->
-</div><!-- /flex min-h-screen -->
-<?php ob_start(); ?>
-<div id="confirmModal" class="hidden fixed inset-0 bg-black/50 z-50 flex items-center justify-center">
-<div id="confirmModalContent" class="bg-white dark:bg-[#1a2634] rounded-xl p-6 max-w-md w-full mx-4 shadow-xl">
-</div>
-</div>
-<script>
-function closeConfirmModal() {
-    const modal = document.getElementById('confirmModal');
-    if (modal) {
-        modal.classList.add('hidden');
-        modal.classList.remove('flex');
-    }
-}
-
-function confirmLogout(event) {
-    event.preventDefault();
-    const modal = document.getElementById('confirmModal');
-    const content = document.getElementById('confirmModalContent');
-    if (modal && content) {
-        content.innerHTML = `
-            <div class="flex items-center justify-between mb-4">
-                <h3 class="text-lg font-bold text-[#0d131b] dark:text-white">Log Out?</h3>
-                <button onclick="closeConfirmModal()" class="text-[#4c6c9a] hover:text-[#0d131b] dark:text-slate-400 dark:hover:text-white">
-                    <span class="material-symbols-outlined">close</span>
-                </button>
-            </div>
-            <p class="text-sm text-[#4c6c9a] dark:text-slate-400 mb-4">Are you sure you want to log out?</p>
-            <div class="flex gap-2">
-                <button type="button" onclick="closeConfirmModal()" class="flex-1 rounded-lg border border-[#cfd9e7] dark:border-slate-600 bg-white dark:bg-[#1a2634] text-[#0d131b] dark:text-white py-2 text-sm font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors">
-                    No
-                </button>
-                <a href="logout.php" class="flex-1 rounded-lg bg-red-600 text-white py-2 text-sm font-semibold hover:bg-red-700 transition-colors text-center">
-                    Yes
-                </a>
-            </div>
-        `;
-        modal.classList.remove('hidden');
-        modal.classList.add('flex');
-    }
-}
-
-// Close modal on Escape key
-document.addEventListener('keydown', function(e) {
-    if (e.key === 'Escape') {
-        closeConfirmModal();
-    }
-});
-</script>
-<?php $extra_scripts = ob_get_clean(); include ROOT_PATH . '/views/layout/footer.php'; ?>
+<?php layout_end(); ?>

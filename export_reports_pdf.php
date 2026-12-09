@@ -157,7 +157,7 @@ try {
         SELECT COALESCE(SUM(amount), 0) as total 
         FROM tbl_payments 
         WHERE payment_status = 'Completed' 
-        AND payment_date >= ? AND payment_date <= ?
+        AND COALESCE(payment_date, created_at) >= ? AND COALESCE(payment_date, created_at) <= ?
     ");
     $revenue_stmt->bind_param("ss", $start_date_str, $end_date_str);
     $revenue_stmt->execute();
@@ -172,7 +172,7 @@ try {
         SELECT COALESCE(SUM(amount), 0) as total 
         FROM tbl_payments 
         WHERE payment_status = 'Completed' 
-        AND payment_date >= ? AND payment_date <= ?
+        AND COALESCE(payment_date, created_at) >= ? AND COALESCE(payment_date, created_at) <= ?
     ");
     $revenue_prev_stmt->bind_param("ss", $prev_start_str, $prev_end_str);
     $revenue_prev_stmt->execute();
