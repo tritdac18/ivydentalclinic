@@ -64,7 +64,15 @@ $extra_head = $extra_head ?? '';
     }
 </script>
 
+<style>
+    html { scroll-behavior: smooth; }
+    .material-symbols-outlined { font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24; vertical-align: middle; }
+    /* One consistent look for form controls across all roles/pages */
+    main input:not([type=checkbox]):not([type=radio]):not([type=file]), main select, main textarea { border-radius: .5rem; }
+    main table { border-collapse: collapse; }
+    @media print { aside, header, #sidebar-backdrop { display: none !important; } .lg\:ml-64 { margin-left: 0 !important; } }
+</style>
 <?php echo $extra_head; ?>
 </head>
-<body class="bg-background-light dark:bg-background-dark font-display text-[#0d131b] dark:text-slate-100 antialiased min-h-screen flex">
+<body class="bg-background-light dark:bg-background-dark font-display text-[#0d131b] dark:text-slate-100 antialiased min-h-screen">
 

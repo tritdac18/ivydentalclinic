@@ -4,9 +4,10 @@
  * Automatically verifies payment when patient returns from PayMongo
  */
 
-require_once __DIR__ . '/config/db.php';
-require_once __DIR__ . '/config/security.php';
-require_once __DIR__ . '/services/payment_service.php';
+require_once __DIR__ . '/../../config/db.php';
+require_once __DIR__ . '/../../config/security.php';
+require_once __DIR__ . '/../../config/payment_mode.php';
+require_once __DIR__ . '/../../services/payment_service.php';
 
 requireLogin();
 
@@ -63,6 +64,7 @@ if ($patient_id > 0) {
                 $update_apt->bind_param("i", $payment['appointment_id']);
                 $update_apt->execute();
                 $update_apt->close();
+                ensureInvoiceForAppointment($conn, (int)$payment['appointment_id']);
                 
                 $verified = true;
                 $message = "Payment verified successfully! Your appointment is now scheduled.";
@@ -84,7 +86,7 @@ if ($patient_id > 0) {
 }
 
 // Redirect to appointments page after 3 seconds
-header("refresh:3;url=appointments.php");
+header("refresh:3;url=../../appointments.php");
 ?>
 <!DOCTYPE html>
 <html>

@@ -96,14 +96,24 @@ if (isset($_GET['code'])) {
         $client->setAuthConfig(GMAIL_CREDENTIALS_PATH);
         $client->addScope(GMAIL_SCOPE);
         $client->setRedirectUri(GMAIL_REDIRECT_URI);
-        
+        $client->setAccessType('offline');
+        $client->setPrompt('select_account consent');
+
         // Exchange authorization code for access token
         $accessToken = $client->fetchAccessTokenWithAuthCode($_GET['code']);
-        
+
         if (array_key_exists('error', $accessToken)) {
             throw new Exception($accessToken['error_description'] ?? $accessToken['error']);
         }
-        
+
+        // Preserve existing refresh_token if Google did not return a new one
+        if (empty($accessToken['refresh_token']) && file_exists(GMAIL_TOKEN_PATH)) {
+            $prevToken = json_decode(file_get_contents(GMAIL_TOKEN_PATH), true);
+            if (is_array($prevToken) && !empty($prevToken['refresh_token'])) {
+                $accessToken['refresh_token'] = $prevToken['refresh_token'];
+            }
+        }
+
         // Save token to file
         if (!file_exists(dirname(GMAIL_TOKEN_PATH))) {
             mkdir(dirname(GMAIL_TOKEN_PATH), 0700, true);

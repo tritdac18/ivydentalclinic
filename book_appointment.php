@@ -10,6 +10,13 @@ if (session_status() === PHP_SESSION_NONE) {
 
 require_once 'config/db.php';
 require_once 'config/security.php';
+require_once 'config/payment_mode.php';
+try {
+    $demo_payment_mode = isDemoPaymentMode();
+} catch (RuntimeException $error) {
+    http_response_code(503);
+    exit('Demo payments are only available on a localhost PHP development server.');
+}
 
 // Include dentist availability functions
 $dentist_availability_path = __DIR__ . '/functions/dentist_availability.php';
@@ -963,86 +970,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_SESSION['booking_data'])) {
 // Check if downpayment is required
 $payment_required = isset($_GET['payment_required']) && isset($_SESSION['pending_appointment']);
 $pending_appointment = $_SESSION['pending_appointment'] ?? null;
+if ($payment_required && $pending_appointment && empty($_SESSION['downpayment_csrf_token'])) {
+    $_SESSION['downpayment_csrf_token'] = bin2hex(random_bytes(32));
+}
 
 // Close any remaining connection
 if (isset($conn) && $conn) {
     $conn->close();
 }
-?>
-<!DOCTYPE html>
-<html class="light" lang="en">
-<head>
-<meta charset="utf-8"/>
-<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-    <?php if (function_exists('outputCachePreventionMeta')) outputCachePreventionMeta(); ?>
-<title>General Booking - Ivy Dental Clinic</title>
-<link href="https://fonts.googleapis.com" rel="preconnect"/>
-<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&display=swap" rel="stylesheet"/>
-<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
-<script id="tailwind-config">
-        tailwind.config = {
-            darkMode: "class",
-            theme: {
-                extend: {
-                    colors: {
-                        "primary": "#136dec",
-                        "primary-dark": "#0e52b5",
-                        "accent-green": "#10b981",
-                        "background-light": "#f6f7f8",
-                        "background-dark": "#101822",
-                        "surface-light": "#ffffff",
-                        "surface-dark": "#1a2430",
-                        "text-main-light": "#0d131b",
-                        "text-main-dark": "#e2e8f0",
-                        "text-sub-light": "#4c6c9a",
-                        "text-sub-dark": "#94a3b8",
-                        "border-light": "#e7ecf3",
-                        "border-dark": "#2d3748",
-                    },
-                    fontFamily: {
-                        "display": ["Inter", "sans-serif"]
-                    },
-                    borderRadius: {"DEFAULT": "0.25rem", "lg": "0.5rem", "xl": "0.75rem", "full": "9999px"},
-                },
-            },
-        }
-    </script>
-<style>
-        body { font-family: 'Inter', sans-serif; }
-        .material-symbols-outlined { font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24; }
-    </style>
-</head>
-<body class="bg-background-light dark:bg-background-dark text-text-main-light dark:text-text-main-dark min-h-screen flex flex-col font-display">
-<header class="sticky top-0 z-50 bg-surface-light dark:bg-surface-dark border-b border-border-light dark:border-border-dark px-4 md:px-10 py-3 shadow-sm transition-colors duration-200">
-<div class="max-w-[1440px] mx-auto w-full flex items-center justify-between">
-<div class="flex items-center gap-3">
-<div class="text-primary size-8">
-<span class="material-symbols-outlined text-3xl">dentistry</span>
-</div>
-<h2 class="text-text-main-light dark:text-white text-lg font-bold tracking-tight">Ivy Dental Clinic</h2>
-</div>
-<div class="flex items-center gap-4">
-<a href="landing.php" class="flex items-center gap-2 text-text-sub-light hover:text-primary transition-colors text-sm font-medium">
-<span class="material-symbols-outlined text-xl">arrow_back</span>
-<span>Go Back to Dashboard</span>
-</a>
-</div>
-</div>
-</header>
 
-<main class="flex-1 w-full max-w-[1440px] mx-auto px-4 md:px-10 py-8 flex flex-col gap-6">
-<div class="flex justify-between items-end mb-4">
-<div>
-                <h1 class="text-3xl md:text-4xl font-black text-text-main-light dark:text-white mb-2">
-                    <?php echo ($edit_appointment_id > 0 ? 'Reschedule' : 'General Booking'); ?>
-                </h1>
-                <p class="text-text-sub-light dark:text-text-sub-dark text-lg">
-                    <?php echo ($edit_appointment_id > 0 ? 'Update your appointment.' : 'Create a new appointment request.'); ?>
-                </p>
-</div>
-</div>
+$page_title = ($edit_appointment_id > 0 ? 'Reschedule Appointment' : 'Book Appointment');
+if (empty($user_name) && !empty($patient_data)) {
+    $user_name = trim(($patient_data['first_name'] ?? '') . ' ' . ($patient_data['last_name'] ?? ''));
+}
+layout_begin(['title' => $page_title]);
+layout_page_heading(
+    ($edit_appointment_id > 0 ? 'Reschedule Appointment' : 'Book Appointment'),
+    ($edit_appointment_id > 0 ? 'Update your appointment date, time, or service.' : 'Select a date, time, and service for your dental visit.')
+);
+?>
 
         <?php if (isset($_SESSION['booking_errors'])): ?>
         <div class="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-lg dark:bg-red-900/20 dark:border-red-800 dark:text-red-400">
@@ -1061,16 +1007,16 @@ if (isset($conn) && $conn) {
 <div class="grid grid-cols-1 lg:grid-cols-12 gap-8">
                 <!-- Left Column - Date & Time -->
 <div class="lg:col-span-8 flex flex-col gap-6">
-<section class="bg-surface-light dark:bg-surface-dark rounded-2xl border border-border-light dark:border-border-dark overflow-hidden p-6 shadow-sm">
-<h3 class="text-lg font-bold text-text-main-light dark:text-white mb-6 flex items-center gap-2">
+<section class="bg-white dark:bg-[#1a2634] rounded-xl border border-[#e7ecf3] dark:border-slate-700 overflow-hidden p-6 shadow-sm">
+<h3 class="text-lg font-bold text-[#0d131b] dark:text-white mb-6 flex items-center gap-2">
 <span class="flex items-center justify-center size-8 rounded-full bg-primary/10 text-primary text-sm font-bold">1</span>
                         Date &amp; Time
                     </h3>
 <div class="flex flex-col md:flex-row gap-8">
                         <div class="flex-1">
-                        <label for="scheduled_date" class="block text-sm font-medium text-text-sub-light dark:text-text-sub-dark mb-2">Select Date</label>
+                        <label for="scheduled_date" class="block text-sm font-medium text-[#4c6c9a] dark:text-slate-400 mb-2">Select Date</label>
                                 <input type="date" name="scheduled_date" id="scheduled_date" 
-                                    class="w-full rounded-lg border border-border-light dark:border-border-dark bg-background-light dark:bg-background-dark text-text-main-light dark:text-white focus:ring-primary focus:border-primary text-sm p-3" 
+                                    class="w-full rounded-lg border border-[#e7ecf3] dark:border-slate-700 bg-background-light dark:bg-background-dark text-[#0d131b] dark:text-white focus:ring-primary focus:border-primary text-sm p-3" 
                                     value="<?php 
                                         if (isset($form_data['scheduled_date'])) {
                                             echo htmlspecialchars($form_data['scheduled_date']);
@@ -1081,9 +1027,9 @@ if (isset($conn) && $conn) {
                                     min="<?php echo date('Y-m-d'); ?>" required/>
 </div>
                         <div class="flex-1">
-                        <label for="scheduled_time" class="block text-sm font-medium text-text-sub-light dark:text-text-sub-dark mb-2">Select Time</label>
+                        <label for="scheduled_time" class="block text-sm font-medium text-[#4c6c9a] dark:text-slate-400 mb-2">Select Time</label>
                                 <select name="scheduled_time" id="scheduled_time" 
-                                    class="w-full rounded-lg border border-border-light dark:border-border-dark bg-background-light dark:bg-background-dark text-text-main-light dark:text-white focus:ring-primary focus:border-primary text-sm p-3" required>
+                                    class="w-full rounded-lg border border-[#e7ecf3] dark:border-slate-700 bg-background-light dark:bg-background-dark text-[#0d131b] dark:text-white focus:ring-primary focus:border-primary text-sm p-3" required>
 <option value="">Select time</option>
 <?php
                                     $selected_time = '';
@@ -1123,9 +1069,9 @@ if (isset($conn) && $conn) {
                             </div>
                         </div>
                         <div class="mt-6">
-                        <label for="dentist_id" class="block text-sm font-medium text-text-sub-light dark:text-text-sub-dark mb-2">Select Dentist (Optional)</label>
+                        <label for="dentist_id" class="block text-sm font-medium text-[#4c6c9a] dark:text-slate-400 mb-2">Select Dentist (Optional)</label>
                             <select name="dentist_id" id="dentist_id" 
-                                class="w-full rounded-lg border border-border-light dark:border-border-dark bg-background-light dark:bg-background-dark text-text-main-light dark:text-white focus:ring-primary focus:border-primary text-sm p-3">
+                                class="w-full rounded-lg border border-[#e7ecf3] dark:border-slate-700 bg-background-light dark:bg-background-dark text-[#0d131b] dark:text-white focus:ring-primary focus:border-primary text-sm p-3">
                                 <option value="">Let system decide (recommended)</option>
                                 <?php
                                 if (!empty($dentists)) {
@@ -1139,7 +1085,7 @@ if (isset($conn) && $conn) {
                                 }
                                 ?>
                             </select>
-                            <p class="text-xs text-text-sub-light dark:text-text-sub-dark mt-2">
+                            <p class="text-xs text-[#4c6c9a] dark:text-slate-400 mt-2">
                                 If you select a specific dentist, we'll check their schedule and availability. Otherwise, we'll automatically assign an available dentist.
                             </p>
                         </div>
@@ -1155,8 +1101,8 @@ if (isset($conn) && $conn) {
 
                 <!-- Right Column - Patient Details & Summary -->
 <div class="lg:col-span-4 flex flex-col gap-6">
-<div class="bg-surface-light dark:bg-surface-dark rounded-2xl border border-border-light dark:border-border-dark shadow-sm p-6 sticky top-24">
-<h3 class="text-lg font-bold text-text-main-light dark:text-white mb-6">Patient Details</h3>
+<div class="bg-white dark:bg-[#1a2634] rounded-xl border border-[#e7ecf3] dark:border-slate-700 shadow-sm p-6 sticky top-24">
+<h3 class="text-lg font-bold text-[#0d131b] dark:text-white mb-6">Patient Details</h3>
 <div class="flex flex-col gap-4">
                             <?php
                             $is_logged_in_patient = ($user_type === 'patient' && isset($patient_data) && !empty($patient_data));
@@ -1165,61 +1111,61 @@ if (isset($conn) && $conn) {
                             ?>
                             
 <div>
-                                <label for="patient_first_name" class="block text-sm font-medium text-text-sub-light dark:text-text-sub-dark mb-1">
+                                <label for="patient_first_name" class="block text-sm font-medium text-[#4c6c9a] dark:text-slate-400 mb-1">
                                     First Name
                                     <?php if ($is_logged_in_patient): ?>
-                                    <span class="text-xs text-text-sub-light dark:text-text-sub-dark ml-1">(from your account)</span>
+                                    <span class="text-xs text-[#4c6c9a] dark:text-slate-400 ml-1">(from your account)</span>
                                     <?php endif; ?>
                                 </label>
-                                <input class="w-full rounded-lg border border-border-light dark:border-border-dark bg-background-light dark:bg-background-dark text-text-main-light dark:text-white focus:ring-primary focus:border-primary text-sm p-2 <?php echo $readonly_class; ?>" 
+                                <input class="w-full rounded-lg border border-[#e7ecf3] dark:border-slate-700 bg-background-light dark:bg-background-dark text-[#0d131b] dark:text-white focus:ring-primary focus:border-primary text-sm p-2 <?php echo $readonly_class; ?>" 
                                     placeholder="Enter first name" type="text" name="first_name" id="patient_first_name" autocomplete="given-name"
                                     value="<?php echo htmlspecialchars($form_data['first_name'] ?? ($patient_data['first_name'] ?? '')); ?>" 
                                     <?php echo $readonly_attr; ?> required/>
 </div>
                             
 <div>
-                                <label for="patient_last_name" class="block text-sm font-medium text-text-sub-light dark:text-text-sub-dark mb-1">
+                                <label for="patient_last_name" class="block text-sm font-medium text-[#4c6c9a] dark:text-slate-400 mb-1">
                                     Last Name
                                     <?php if ($is_logged_in_patient): ?>
-                                    <span class="text-xs text-text-sub-light dark:text-text-sub-dark ml-1">(from your account)</span>
+                                    <span class="text-xs text-[#4c6c9a] dark:text-slate-400 ml-1">(from your account)</span>
                                     <?php endif; ?>
                                 </label>
-                                <input class="w-full rounded-lg border border-border-light dark:border-border-dark bg-background-light dark:bg-background-dark text-text-main-light dark:text-white focus:ring-primary focus:border-primary text-sm p-2 <?php echo $readonly_class; ?>" 
+                                <input class="w-full rounded-lg border border-[#e7ecf3] dark:border-slate-700 bg-background-light dark:bg-background-dark text-[#0d131b] dark:text-white focus:ring-primary focus:border-primary text-sm p-2 <?php echo $readonly_class; ?>" 
                                     placeholder="Enter last name" type="text" name="last_name" id="patient_last_name" autocomplete="family-name"
                                     value="<?php echo htmlspecialchars($form_data['last_name'] ?? ($patient_data['last_name'] ?? '')); ?>" 
                                     <?php echo $readonly_attr; ?> required/>
 </div>
                             
 <div>
-                                <label for="patient_phone" class="block text-sm font-medium text-text-sub-light dark:text-text-sub-dark mb-1">
+                                <label for="patient_phone" class="block text-sm font-medium text-[#4c6c9a] dark:text-slate-400 mb-1">
                                     Phone Number
                                     <?php if ($is_logged_in_patient): ?>
-                                    <span class="text-xs text-text-sub-light dark:text-text-sub-dark ml-1">(from your account)</span>
+                                    <span class="text-xs text-[#4c6c9a] dark:text-slate-400 ml-1">(from your account)</span>
                                     <?php endif; ?>
                                 </label>
-                                <input class="w-full rounded-lg border border-border-light dark:border-border-dark bg-background-light dark:bg-background-dark text-text-main-light dark:text-white focus:ring-primary focus:border-primary text-sm p-2 <?php echo $readonly_class; ?>" 
+                                <input class="w-full rounded-lg border border-[#e7ecf3] dark:border-slate-700 bg-background-light dark:bg-background-dark text-[#0d131b] dark:text-white focus:ring-primary focus:border-primary text-sm p-2 <?php echo $readonly_class; ?>" 
                                     placeholder="(+63) 900-000-0000" type="tel" name="phone" id="patient_phone" autocomplete="tel"
                                     value="<?php echo htmlspecialchars($form_data['phone'] ?? ($patient_data['primary_phone'] ?? '')); ?>" 
                                     <?php echo $readonly_attr; ?> required/>
 </div>
                             
 <div>
-                                <label for="patient_email" class="block text-sm font-medium text-text-sub-light dark:text-text-sub-dark mb-1">
+                                <label for="patient_email" class="block text-sm font-medium text-[#4c6c9a] dark:text-slate-400 mb-1">
                                     Email Address
                                     <?php if ($is_logged_in_patient): ?>
-                                    <span class="text-xs text-text-sub-light dark:text-text-sub-dark ml-1">(from your account)</span>
+                                    <span class="text-xs text-[#4c6c9a] dark:text-slate-400 ml-1">(from your account)</span>
                                     <?php endif; ?>
                                 </label>
-                                <input class="w-full rounded-lg border border-border-light dark:border-border-dark bg-background-light dark:bg-background-dark text-text-main-light dark:text-white focus:ring-primary focus:border-primary text-sm p-2 <?php echo $readonly_class; ?>" 
+                                <input class="w-full rounded-lg border border-[#e7ecf3] dark:border-slate-700 bg-background-light dark:bg-background-dark text-[#0d131b] dark:text-white focus:ring-primary focus:border-primary text-sm p-2 <?php echo $readonly_class; ?>" 
                                     placeholder="patient@example.com" type="email" name="email" id="patient_email" autocomplete="email"
                                     value="<?php echo htmlspecialchars($form_data['email'] ?? ($patient_data['email'] ?? '')); ?>" 
                                     <?php echo $readonly_attr; ?> required/>
 </div>
                             
 <div>
-                                <label for="service_id" class="block text-sm font-medium text-text-sub-light dark:text-text-sub-dark mb-1">Service</label>
+                                <label for="service_id" class="block text-sm font-medium text-[#4c6c9a] dark:text-slate-400 mb-1">Service</label>
                                 <select name="service_id" id="service_id" 
-                                    class="w-full rounded-lg border border-border-light dark:border-border-dark bg-background-light dark:bg-background-dark text-text-main-light dark:text-white focus:ring-primary focus:border-primary text-sm p-2" required>
+                                    class="w-full rounded-lg border border-[#e7ecf3] dark:border-slate-700 bg-background-light dark:bg-background-dark text-[#0d131b] dark:text-white focus:ring-primary focus:border-primary text-sm p-2" required>
 <option value="">Select service</option>
                                     <?php
                                     if (!empty($services)) {
@@ -1237,11 +1183,11 @@ if (isset($conn) && $conn) {
                             
 <div id="service_info" class="bg-primary/5 border border-primary/20 rounded-lg p-3 hidden">
 <div class="flex justify-between items-center text-sm">
-<span class="text-text-sub-light dark:text-text-sub-dark">Duration:</span>
-<span class="font-semibold text-text-main-light dark:text-white" id="service_duration">-</span>
+<span class="text-[#4c6c9a] dark:text-slate-400">Duration:</span>
+<span class="font-semibold text-[#0d131b] dark:text-white" id="service_duration">-</span>
 </div>
 <div class="flex justify-between items-center text-sm mt-1">
-<span class="text-text-sub-light dark:text-text-sub-dark">Price:</span>
+<span class="text-[#4c6c9a] dark:text-slate-400">Price:</span>
 <span class="font-bold text-primary" id="service_price">-</span>
 </div>
 </div>
@@ -1286,28 +1232,28 @@ if (isset($conn) && $conn) {
                             </div>
                             
 <div>
-<label for="notes" class="block text-sm font-medium text-text-sub-light dark:text-text-sub-dark mb-1">Notes (Optional)</label>
-                                <textarea class="w-full rounded-lg border border-border-light dark:border-border-dark bg-background-light dark:bg-background-dark text-text-main-light dark:text-white focus:ring-primary focus:border-primary text-sm p-2" 
+<label for="notes" class="block text-sm font-medium text-[#4c6c9a] dark:text-slate-400 mb-1">Notes (Optional)</label>
+                                <textarea class="w-full rounded-lg border border-[#e7ecf3] dark:border-slate-700 bg-background-light dark:bg-background-dark text-[#0d131b] dark:text-white focus:ring-primary focus:border-primary text-sm p-2" 
                                     rows="3" name="notes" id="notes" autocomplete="off" placeholder="Any special requests or concerns..."><?php echo htmlspecialchars($form_data['notes'] ?? ''); ?></textarea>
 </div>
                             
-<div class="h-px bg-border-light dark:bg-border-dark my-2"></div>
+<div class="h-px bg-[#e7ecf3] dark:bg-border-dark my-2"></div>
                             
 <div class="space-y-2 mb-4">
 <div class="flex justify-between items-center text-sm font-medium">
-<span class="text-text-sub-light">Selected:</span>
+<span class="text-[#4c6c9a]">Selected:</span>
 <span class="text-primary font-bold" id="selected-summary">-</span>
 </div>
 <div class="flex justify-between items-center text-sm font-medium">
-<span class="text-text-sub-light">Service:</span>
-<span class="text-text-main-light dark:text-white font-semibold" id="summary-service">-</span>
+<span class="text-[#4c6c9a]">Service:</span>
+<span class="text-[#0d131b] dark:text-white font-semibold" id="summary-service">-</span>
 </div>
 <div class="flex justify-between items-center text-sm font-medium">
-<span class="text-text-sub-light">Duration:</span>
-<span class="text-text-main-light dark:text-white" id="summary-duration">-</span>
+<span class="text-[#4c6c9a]">Duration:</span>
+<span class="text-[#0d131b] dark:text-white" id="summary-duration">-</span>
 </div>
 <div class="flex justify-between items-center text-sm font-medium">
-<span class="text-text-sub-light">Total Price:</span>
+<span class="text-[#4c6c9a]">Total Price:</span>
 <span class="text-primary font-bold text-lg" id="summary-price">₱0.00</span>
 </div>
 </div>
@@ -1320,18 +1266,8 @@ if (isset($conn) && $conn) {
 </div>
 </div>
 </form>
-</main>
 
-<footer class="mt-auto border-t border-border-light dark:border-border-dark bg-white dark:bg-surface-dark py-8">
-<div class="max-w-[1440px] mx-auto px-4 md:px-10 flex flex-col md:flex-row justify-between items-center gap-4">
-<p class="text-text-sub-light dark:text-text-sub-dark text-sm">© 2023 Ivy Dental Clinic. All rights reserved.</p>
-<div class="flex gap-6">
-<a class="text-text-sub-light dark:text-text-sub-dark hover:text-primary text-sm" href="#">Privacy Policy</a>
-<a class="text-text-sub-light dark:text-text-sub-dark hover:text-primary text-sm" href="#">Terms of Service</a>
-<a class="text-text-sub-light dark:text-text-sub-dark hover:text-primary text-sm" href="#">Help Center</a>
-</div>
-</div>
-</footer>
+<?php ob_start(); ?>
 
     <script>
         // Service prerequisites data from PHP
@@ -1950,13 +1886,13 @@ document.addEventListener('DOMContentLoaded', function() {
     <div id="downpaymentModal" class="fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" style="display: flex;">
         <div class="bg-white dark:bg-[#1a2634] rounded-xl shadow-xl max-w-md w-full p-6 max-h-[90vh] overflow-y-auto">
             <div class="flex items-center justify-between mb-4">
-                <h3 class="text-lg font-bold text-[#0d131b] dark:text-white">PayMongo Downpayment Required</h3>
+                <h3 class="text-lg font-bold text-[#0d131b] dark:text-white"><?php echo $demo_payment_mode ? 'Demo Downpayment' : 'PayMongo Downpayment Required'; ?></h3>
                 <span class="text-xs text-[#4c6c9a] dark:text-slate-400">Required</span>
             </div>
             
             <div class="mb-4">
                 <p class="text-sm text-[#4c6c9a] dark:text-slate-400 mb-4">
-                    To confirm your appointment, please pay the downpayment of <strong class="text-primary">₱<?php echo number_format($pending_appointment['downpayment_amount'], 2); ?></strong> (35% of total service price) via PayMongo.
+                    To confirm your appointment, please pay the downpayment of <strong class="text-primary">₱<?php echo number_format($pending_appointment['downpayment_amount'], 2); ?></strong> (35% of total service price)<?php echo $demo_payment_mode ? ' using the local demo payment flow. No real payment will be taken.' : ' via PayMongo.'; ?>
                 </p>
                 
                 <div class="bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-3 mb-4">
@@ -1976,7 +1912,7 @@ document.addEventListener('DOMContentLoaded', function() {
                 <div class="bg-purple-50 dark:bg-purple-900/20 border border-purple-200 dark:border-purple-800 rounded-lg p-4 mb-4">
                     <div class="flex items-center gap-2 mb-2">
                         <span class="material-symbols-outlined text-purple-600 dark:text-purple-400">account_balance_wallet</span>
-                        <h4 class="font-bold text-purple-800 dark:text-purple-300">Pay via PayMongo</h4>
+                        <h4 class="font-bold text-purple-800 dark:text-purple-300"><?php echo $demo_payment_mode ? 'Local payment simulation' : 'Pay via PayMongo'; ?></h4>
                     </div>
                     <div class="space-y-2 text-sm">
                         <div>
@@ -1984,7 +1920,7 @@ document.addEventListener('DOMContentLoaded', function() {
                             <p class="text-purple-900 dark:text-purple-200 font-bold text-lg">₱<?php echo number_format($pending_appointment['downpayment_amount'], 2); ?></p>
                         </div>
                         <p class="text-xs text-purple-700 dark:text-purple-400 mt-3">
-                            💳 Pay securely via PayMongo. You can use GCash, GrabPay, or Credit/Debit Cards.
+                            <?php echo $demo_payment_mode ? 'This demo does not contact a payment provider or charge money.' : '💳 Pay securely via PayMongo. You can use GCash, GrabPay, or Credit/Debit Cards.'; ?>
                         </p>
                     </div>
                 </div>
@@ -2008,20 +1944,20 @@ document.addEventListener('DOMContentLoaded', function() {
             <form id="downpaymentForm" method="POST" action="process_downpayment_paymongo.php">
                 <input type="hidden" name="appointment_id" value="<?php echo $pending_appointment['appointment_id']; ?>">
                 <input type="hidden" name="amount" value="<?php echo $pending_appointment['downpayment_amount']; ?>">
+                <input type="hidden" name="csrf_token" value="<?php echo htmlspecialchars($_SESSION['downpayment_csrf_token'] ?? '', ENT_QUOTES, 'UTF-8'); ?>">
                 
                 <div class="bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg p-3 mb-4">
                     <p class="text-xs text-blue-800 dark:text-blue-300">
-                        <strong>ℹ️ Note:</strong> You will be redirected to PayMongo's secure payment page. Your appointment will be confirmed automatically after successful payment.
+                        <strong>ℹ️ Note:</strong> <?php echo $demo_payment_mode ? 'You will be redirected to a local demo page. Only the explicit “Simulate successful payment” action will mark this demo transaction paid.' : 'You will be redirected to PayMongo’s secure payment page. Your appointment will be confirmed automatically after successful payment.'; ?>
                     </p>
                 </div>
                 
                 <button type="submit" class="w-full rounded-lg bg-primary text-white py-3 text-sm font-semibold hover:bg-primary-dark transition-colors flex items-center justify-center gap-2">
                     <span class="material-symbols-outlined">payment</span>
-                    Proceed to PayMongo
+                    <?php echo $demo_payment_mode ? 'Continue to Demo Payment' : 'Proceed to PayMongo'; ?>
                 </button>
             </form>
         </div>
     </div>
     <?php endif; ?>
-</body>
-</html>
+<?php layout_end(ob_get_clean()); ?>

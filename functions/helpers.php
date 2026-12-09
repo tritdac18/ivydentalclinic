@@ -328,3 +328,67 @@ function status_badge(string $status): string
     return '<span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold ' . $class . '">' . e($status) . '</span>';
 }
 
+/**
+ * Ensure an appointment with a completed downpayment has a corresponding invoice
+ * in tbl_invoices (marked 'Partial' while balance remains).
+ */
+function ensureInvoiceForAppointment(mysqli $conn, int $appointment_id): void
+{
+    if ($appointment_id <= 0) {
+        return;
+    }
+    $chk = $conn->prepare("SELECT invoice_id FROM tbl_invoices WHERE appointment_id = ? LIMIT 1");
+    if (!$chk) {
+        return;
+    }
+    $chk->bind_param('i', $appointment_id);
+    $chk->execute();
+    $exists = $chk->get_result()->num_rows > 0;
+    $chk->close();
+    if ($exists) {
+        return;
+    }
+
+    $apt_stmt = $conn->prepare("
+        SELECT a.patient_id, COALESCE(a.price, sv.base_price, 0) AS total_price,
+               COALESCE((
+                   SELECT SUM(p.amount)
+                   FROM tbl_payments p
+                   WHERE p.appointment_id = a.appointment_id
+                     AND p.payment_type = 'Downpayment'
+                     AND p.payment_status = 'Completed'
+               ), 0) AS downpayment_paid
+        FROM tbl_appointments a
+        LEFT JOIN tbl_service_catalog sv ON a.service_id = sv.service_id
+        WHERE a.appointment_id = ?
+        LIMIT 1
+    ");
+    if (!$apt_stmt) {
+        return;
+    }
+    $apt_stmt->bind_param('i', $appointment_id);
+    $apt_stmt->execute();
+    $row = $apt_stmt->get_result()->fetch_assoc();
+    $apt_stmt->close();
+
+    if (!$row || empty($row['patient_id'])) {
+        return;
+    }
+
+    $patient_id = (int) $row['patient_id'];
+    $total      = (float) $row['total_price'];
+    $dp         = (float) $row['downpayment_paid'];
+    $status     = ($dp > 0 && $dp + 0.01 < $total) ? 'Partial' : (($total > 0 && $dp + 0.01 >= $total) ? 'Paid' : 'Unpaid');
+
+    $ins = $conn->prepare("INSERT INTO tbl_invoices (patient_id, appointment_id, total_amount, payment_status, generated_at) VALUES (?, ?, ?, ?, NOW())");
+    if ($ins) {
+        $ins->bind_param('iids', $patient_id, $appointment_id, $total, $status);
+        $ins->execute();
+        $ins->close();
+    }
+}
+
+
+// Shared portal layout (layout_begin / layout_end / layout_nav)
+require_once __DIR__ . '/layout.php';
+

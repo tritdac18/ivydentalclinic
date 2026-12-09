@@ -1,6 +1,7 @@
-﻿<?php
+<?php
 require_once 'config/db.php';
 require_once 'config/security.php';
+require_once 'config/payment_mode.php';
 
 // Set security headers and check login
 requireLogin();
@@ -101,8 +102,8 @@ if (isset($_SESSION['payment_error_message'])) {
     unset($_SESSION['payment_error_message']);
 }
 
-// Handle discount validation
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'validate_discount') {
+// Handle discount validation (staff only)
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['action'] === 'validate_discount' && $user_type === 'staff') {
     $patient_id = isset($_POST['patient_id']) ? intval($_POST['patient_id']) : 0;
     $discount_type = isset($_POST['discount_type']) ? trim($_POST['discount_type']) : '';
     $discount_id_number = isset($_POST['discount_id_number']) ? trim($_POST['discount_id_number']) : '';
@@ -206,19 +207,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     if (empty($invoice_ids)) {
         $action_message = "Error: No invoices selected for payment.";
     } else {
-        $payment_method = isset($_POST['payment_method']) ? $_POST['payment_method'] : 'Cash';
+        // Patients may only pay online (PayMongo / Demo); Cash is staff-only
+        $payment_method = ($user_type === 'patient')
+            ? 'PayMongo'
+            : (isset($_POST['payment_method']) ? $_POST['payment_method'] : 'Cash');
         // Use current date/time in Asia/Manila timezone
         date_default_timezone_set('Asia/Manila');
         $transaction_date = isset($_POST['transaction_date']) ? $_POST['transaction_date'] : date('Y-m-d H:i:s');
         
-        // If PayMongo is selected, redirect to PayMongo payment link creation
+        // If PayMongo is selected, handle demo checkout or real PayMongo payment link creation
         if ($payment_method === 'PayMongo') {
-            require_once __DIR__ . '/services/payment_service.php';
-            require_once __DIR__ . '/config/paymongo_config.php';
-            
             try {
                 $conn = getDBConnection();
-                $paymentService = new PaymentService();
                 
                 // Calculate total amount for all selected invoices
                 $total_amount = 0;
@@ -236,8 +236,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                             $invoice_stmt->close();
                             throw new Exception("You are not authorized to process payment for this invoice.");
                         }
-                        
-                        $total_amount += floatval($invoice_row['total_amount']);
+
+                        // Compute actual remaining balance after completed downpayment & verified 20% discount
+                        $dp_paid = 0.0;
+                        if (!empty($invoice_row['appointment_id'])) {
+                            $dp_stmt = $conn->prepare("SELECT COALESCE(SUM(amount), 0) AS dp FROM tbl_payments WHERE appointment_id = ? AND payment_type = 'Downpayment' AND payment_status = 'Completed'");
+                            $dp_stmt->bind_param("i", $invoice_row['appointment_id']);
+                            $dp_stmt->execute();
+                            $dp_paid = (float)($dp_stmt->get_result()->fetch_assoc()['dp'] ?? 0);
+                            $dp_stmt->close();
+                        }
+                        $disc_stmt = $conn->prepare("SELECT COUNT(*) AS has_disc FROM tbl_discounts WHERE patient_id = ? AND discount_type IN ('PWD', 'Senior Citizen') AND is_active = 1 AND is_verified = 1");
+                        $disc_stmt->bind_param("i", $invoice_row['patient_id']);
+                        $disc_stmt->execute();
+                        $has_disc = ((int)($disc_stmt->get_result()->fetch_assoc()['has_disc'] ?? 0)) > 0;
+                        $disc_stmt->close();
+
+                        $balance_before_disc = max(0.0, floatval($invoice_row['total_amount']) - $dp_paid);
+                        $discount_amt = $has_disc ? round($balance_before_disc * 0.20, 2) : 0.0;
+                        $amount_due = max(0.0, round($balance_before_disc - $discount_amt, 2));
+
+                        $invoice_row['amount_due'] = $amount_due;
+                        $invoice_row['discount_amount'] = $discount_amt;
+                        $total_amount += $amount_due;
                         $invoice_details[] = $invoice_row;
                     }
                     $invoice_stmt->close();
@@ -246,6 +267,56 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                 if (empty($invoice_details)) {
                     throw new Exception("No valid invoices found");
                 }
+
+                if (isDemoPaymentMode()) {
+                    $transaction_id = 'DEMO-' . bin2hex(random_bytes(16));
+                    $demo_notes = 'DEMO ONLY - no real charge';
+                    $first_payment_id = 0;
+
+                    foreach ($invoice_details as $invoice) {
+                        $invoice_id = $invoice['invoice_id'];
+                        $amount = floatval($invoice['amount_due']);
+                        $disc_amt = floatval($invoice['discount_amount']);
+                        $invoice_patient_id = $invoice['patient_id'];
+                        $invoice_appointment_id = isset($invoice['appointment_id']) && $invoice['appointment_id'] > 0 ? $invoice['appointment_id'] : null;
+
+                        if (empty($invoice_patient_id)) {
+                            error_log("ERROR: Missing patient_id for invoice #{$invoice_id}");
+                            continue;
+                        }
+
+                        $insert_stmt = $conn->prepare("
+                            INSERT INTO tbl_payments
+                            (payment_type, invoice_id, appointment_id, patient_id, amount, payment_method, transaction_id, payment_status, payment_date, notes)
+                            VALUES ('Invoice Payment', ?, ?, ?, ?, 'Online', ?, 'Pending', NOW(), ?)
+                        ");
+                        $note = $demo_notes . ($disc_amt > 0 ? (" | 20% discount: ₱" . number_format($disc_amt, 2)) : '');
+                        $insert_stmt->bind_param("iiidss", $invoice_id, $invoice_appointment_id, $invoice_patient_id, $amount, $transaction_id, $note);
+
+                        if (!$insert_stmt->execute()) {
+                            $err = $insert_stmt->error;
+                            $insert_stmt->close();
+                            throw new Exception("Failed to create demo payment for invoice #{$invoice_id}: " . $err);
+                        }
+
+                        if ($first_payment_id === 0) {
+                            $first_payment_id = $conn->insert_id;
+                        }
+                        $insert_stmt->close();
+                    }
+
+                    if ($first_payment_id <= 0) {
+                        throw new Exception("Failed to create demo payment record.");
+                    }
+
+    $conn->close();
+                    header("Location: payments/demo/checkout.php?payment_id=" . $first_payment_id);
+                    exit();
+                }
+
+                require_once __DIR__ . '/services/payment_service.php';
+                require_once __DIR__ . '/config/paymongo_config.php';
+                $paymentService = new PaymentService();
                 
                 $paymongo_patient_id = $invoice_details[0]['patient_id'];
                 $description = count($invoice_details) > 1 
@@ -268,7 +339,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                     // Create pending payment record for each invoice
                     foreach ($invoice_details as $invoice) {
                         $invoice_id = $invoice['invoice_id'];
-                        $amount = floatval($invoice['total_amount']);
+                        $amount = floatval($invoice['amount_due']);
+                        $disc_amt = floatval($invoice['discount_amount']);
                         $invoice_patient_id = $invoice['patient_id'];
                         $invoice_appointment_id = isset($invoice['appointment_id']) && $invoice['appointment_id'] > 0 ? $invoice['appointment_id'] : null;
                         
@@ -282,8 +354,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                             continue;
                         }
                         
-                        $insert_stmt = $conn->prepare("INSERT INTO tbl_payments (payment_type, invoice_id, appointment_id, patient_id, amount, payment_method, transaction_id, payment_status, created_at) VALUES ('Invoice Payment', ?, ?, ?, ?, 'E-Wallet', ?, 'Pending', ?)");
-                        $insert_stmt->bind_param("iiidss", $invoice_id, $invoice_appointment_id, $invoice_patient_id, $amount, $transaction_id, $created_at);
+                        $insert_stmt = $conn->prepare("INSERT INTO tbl_payments (payment_type, invoice_id, appointment_id, patient_id, amount, payment_method, transaction_id, payment_status, payment_date, created_at) VALUES ('Invoice Payment', ?, ?, ?, ?, 'E-Wallet', ?, 'Pending', ?, ?)");
+                        $insert_stmt->bind_param("iiidsss", $invoice_id, $invoice_appointment_id, $invoice_patient_id, $amount, $transaction_id, $created_at, $created_at);
                         
                         if (!$insert_stmt->execute()) {
                             error_log("ERROR: Failed to insert payment for invoice #{$invoice_id}: " . $insert_stmt->error);
@@ -293,7 +365,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                         $insert_stmt->close();
                     }
                     
-                    $conn->close();
+    $conn->close();
                     
                     // Redirect to PayMongo checkout
                     header("Location: " . $result['checkout_url']);
@@ -332,10 +404,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                     $invoice_result = $invoice_stmt->get_result();
                     
                     if ($invoice_row = $invoice_result->fetch_assoc()) {
-                        $amount = floatval($invoice_row['total_amount']);
                         $patient_id = $invoice_row['patient_id'];
                         $appointment_id = $invoice_row['appointment_id'];
-                        
+
+                        // Compute actual remaining balance after completed downpayment & verified 20% discount
+                        $dp_paid = 0.0;
+                        if (!empty($appointment_id)) {
+                            $dp_stmt = $conn->prepare("SELECT COALESCE(SUM(amount), 0) AS dp FROM tbl_payments WHERE appointment_id = ? AND payment_type = 'Downpayment' AND payment_status = 'Completed'");
+                            $dp_stmt->bind_param("i", $appointment_id);
+                            $dp_stmt->execute();
+                            $dp_paid = (float)($dp_stmt->get_result()->fetch_assoc()['dp'] ?? 0);
+                            $dp_stmt->close();
+                        }
+                        $disc_stmt = $conn->prepare("SELECT COUNT(*) AS has_disc FROM tbl_discounts WHERE patient_id = ? AND discount_type IN ('PWD', 'Senior Citizen') AND is_active = 1 AND is_verified = 1");
+                        $disc_stmt->bind_param("i", $patient_id);
+                        $disc_stmt->execute();
+                        $has_disc = ((int)($disc_stmt->get_result()->fetch_assoc()['has_disc'] ?? 0)) > 0;
+                        $disc_stmt->close();
+
+                        $balance_before_disc = max(0.0, floatval($invoice_row['total_amount']) - $dp_paid);
+                        $discount_amt = $has_disc ? round($balance_before_disc * 0.20, 2) : 0.0;
+                        $amount = max(0.0, round($balance_before_disc - $discount_amt, 2));
+                        $staff_validator_id = ($user_type === 'staff') ? (int)$_SESSION['user_id'] : null;
+
                         if ($has_payment_type) {
                             // Use unified payments table (payment_type, appointment_id, patient_id)
                             // Always set a non-null transaction_id for tracking (even for Cash)
@@ -345,10 +436,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                             
                             $insert_stmt = $conn->prepare("
                                 INSERT INTO tbl_payments 
-                                (payment_type, invoice_id, appointment_id, patient_id, amount, payment_method, transaction_id, payment_date, payment_status) 
-                                VALUES ('Invoice Payment', ?, ?, ?, ?, ?, ?, ?, 'Completed')
+                                (payment_type, invoice_id, appointment_id, patient_id, amount, payment_method, transaction_id, payment_date, payment_status, staff_validator_id, notes) 
+                                VALUES ('Invoice Payment', ?, ?, ?, ?, ?, ?, ?, 'Completed', ?, ?)
                             ");
-                            $insert_stmt->bind_param("iiidsss", $invoice_id, $appointment_id, $patient_id, $amount, $payment_method, $transaction_id, $transaction_date);
+                            $note = $discount_amt > 0 ? ("20% discount applied: ₱" . number_format($discount_amt, 2)) : null;
+                            $insert_stmt->bind_param("iiidsssis", $invoice_id, $appointment_id, $patient_id, $amount, $payment_method, $transaction_id, $transaction_date, $staff_validator_id, $note);
                         } else {
                             // Use old table structure (legacy fallback)
                             $insert_stmt = $conn->prepare("INSERT INTO tbl_payments (invoice_id, amount, payment_method, transaction_date) VALUES (?, ?, ?, ?)");
@@ -379,19 +471,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                     $invoice_stmt->close();
                 }
                 
-                // Update appointment statuses to Completed
-                if (!empty($appointment_ids_updated)) {
-                    $appointment_ids_str = implode(',', array_map('intval', $appointment_ids_updated));
-                    $update_appointments_stmt = $conn->prepare("UPDATE tbl_appointments SET status = 'Completed' WHERE appointment_id IN ($appointment_ids_str)");
-                    $update_appointments_stmt->execute();
-                    $update_appointments_stmt->close();
-                    
-                    // Create/update maintenance records for completed appointments
-                    require_once __DIR__ . '/services/maintenance_service.php';
-                    foreach ($appointment_ids_updated as $appointment_id) {
-                        MaintenanceService::handleAppointmentCompletion($appointment_id);
-                    }
-                }
+                // Appointments only become Completed when the dentist confirms check-up in appointments.php
                 
                 // Note: Discount validation is now handled separately via the discount validation modal
                 // Discounts are automatically applied based on patient's registered discount IDs in the invoice breakdown
@@ -399,9 +479,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
                 // Store success message
                 if ($processed_count > 0) {
                     $message = "Payment processed successfully! " . $processed_count . " invoice(s) marked as Paid.";
-                    if (!empty($appointment_ids_updated)) {
-                        $message .= " " . count($appointment_ids_updated) . " appointment(s) updated to Completed.";
-                    }
                     if (!empty($failed_invoices)) {
                         $message .= " Warning: " . count($failed_invoices) . " invoice(s) could not be processed.";
                     }
@@ -428,6 +505,22 @@ try {
     // Check if tables exist
     $invoice_table_check = $conn->query("SHOW TABLES LIKE 'tbl_invoices'");
     if ($invoice_table_check && $invoice_table_check->num_rows > 0) {
+        // Ensure appointments with completed downpayments have an invoice record
+        $sync_res = $conn->query("
+            SELECT DISTINCT a.appointment_id
+            FROM tbl_appointments a
+            INNER JOIN tbl_payments dp ON dp.appointment_id = a.appointment_id
+              AND dp.payment_type = 'Downpayment'
+              AND dp.payment_status = 'Completed'
+            LEFT JOIN tbl_invoices i ON i.appointment_id = a.appointment_id
+            WHERE i.invoice_id IS NULL
+        ");
+        if ($sync_res) {
+            while ($sr = $sync_res->fetch_assoc()) {
+                ensureInvoiceForAppointment($conn, (int)$sr['appointment_id']);
+            }
+        }
+
         // Fetch unpaid invoices with patient and appointment details (including discount IDs and downpayment info)
         // Include 'Unpaid', 'Partial', and also check for NULL status (treat as unpaid)
         // For patients: only show their own invoices
@@ -517,73 +610,114 @@ try {
         }
     }
     
-    // Fetch staff members for validator dropdown
+    // Staff-only data: staff members and patient list for discount validation
     $staff_members = [];
-    $staff_stmt = $conn->prepare("SELECT staff_id, first_name, last_name, role FROM tbl_staff ORDER BY first_name, last_name");
-    $staff_stmt->execute();
-    $staff_result = $staff_stmt->get_result();
-    while ($row = $staff_result->fetch_assoc()) {
-        $staff_members[] = $row;
-    }
-    $staff_stmt->close();
-    
-    // Fetch all patients for discount validation dropdown
     $patients_list = [];
-    try {
-        // Fetch all patients with their active verified discounts
-        $patients_stmt = $conn->prepare("
-            SELECT 
-                p.patient_id, 
-                p.first_name, 
-                p.last_name, 
-                p.email,
-                MAX(CASE WHEN d.discount_type = 'PWD' AND d.is_active = 1 AND d.is_verified = 1 THEN d.id_number ELSE NULL END) as pwd_id_number,
-                MAX(CASE WHEN d.discount_type = 'Senior Citizen' AND d.is_active = 1 AND d.is_verified = 1 THEN d.id_number ELSE NULL END) as senior_citizen_id_number
-            FROM tbl_patients p
-            LEFT JOIN tbl_discounts d ON p.patient_id = d.patient_id AND d.is_active = 1 AND d.is_verified = 1
-            GROUP BY p.patient_id, p.first_name, p.last_name, p.email
-            ORDER BY p.first_name, p.last_name
-        ");
-        
-        if ($patients_stmt) {
-            $patients_stmt->execute();
-            $patients_result = $patients_stmt->get_result();
-            
-            while ($row = $patients_result->fetch_assoc()) {
-                $patients_list[] = $row;
-            }
-            $patients_stmt->close();
-        } else {
-            error_log("Failed to prepare patient query: " . $conn->error);
+    if ($user_type === 'staff') {
+        $staff_stmt = $conn->prepare("SELECT staff_id, first_name, last_name, role FROM tbl_staff ORDER BY first_name, last_name");
+        $staff_stmt->execute();
+        $staff_result = $staff_stmt->get_result();
+        while ($row = $staff_result->fetch_assoc()) {
+            $staff_members[] = $row;
         }
-    } catch (Exception $e) {
-        // If there's an error fetching patients, log it and continue with empty list
-        error_log("Error fetching patients: " . $e->getMessage());
-        if (empty($action_message)) {
-            $action_message = "Warning: Could not fetch patient list. Please check database connection.";
+        $staff_stmt->close();
+        
+        try {
+            // Fetch all patients with their active verified discounts
+            $patients_stmt = $conn->prepare("
+                SELECT 
+                    p.patient_id, 
+                    p.first_name, 
+                    p.last_name, 
+                    p.email,
+                    MAX(CASE WHEN d.discount_type = 'PWD' AND d.is_active = 1 AND d.is_verified = 1 THEN d.id_number ELSE NULL END) as pwd_id_number,
+                    MAX(CASE WHEN d.discount_type = 'Senior Citizen' AND d.is_active = 1 AND d.is_verified = 1 THEN d.id_number ELSE NULL END) as senior_citizen_id_number
+                FROM tbl_patients p
+                LEFT JOIN tbl_discounts d ON p.patient_id = d.patient_id AND d.is_active = 1 AND d.is_verified = 1
+                GROUP BY p.patient_id, p.first_name, p.last_name, p.email
+                ORDER BY p.first_name, p.last_name
+            ");
+            
+            if ($patients_stmt) {
+                $patients_stmt->execute();
+                $patients_result = $patients_stmt->get_result();
+                
+                while ($row = $patients_result->fetch_assoc()) {
+                    $patients_list[] = $row;
+                }
+                $patients_stmt->close();
+            } else {
+                error_log("Failed to prepare patient query: " . $conn->error);
+            }
+        } catch (Exception $e) {
+            error_log("Error fetching patients: " . $e->getMessage());
+            if (empty($action_message)) {
+                $action_message = "Warning: Could not fetch patient list. Please check database connection.";
+            }
         }
     }
     
+    // Recent payments & downpayments (all statuses: Pending, Completed, Failed, etc.)
+    $recent_payments = [];
+    if ($user_type === 'patient' && isset($patient_id)) {
+        $rp_stmt = $conn->prepare("
+            SELECT p.payment_id, p.payment_type, p.amount, p.payment_method, p.payment_status,
+                   p.transaction_id, COALESCE(p.payment_date, p.created_at) AS tx_date,
+                   p.invoice_id, p.appointment_id,
+                   COALESCE(i.payment_status, i_apt.payment_status) AS invoice_status,
+                   COALESCE(sv.service_name, sv_inv.service_name, 'Dental Service') AS service_name
+            FROM tbl_payments p
+            LEFT JOIN tbl_appointments a ON p.appointment_id = a.appointment_id
+            LEFT JOIN tbl_service_catalog sv ON a.service_id = sv.service_id
+            LEFT JOIN tbl_invoices i ON p.invoice_id = i.invoice_id
+            LEFT JOIN tbl_invoices i_apt ON p.appointment_id = i_apt.appointment_id
+            LEFT JOIN tbl_appointments a_inv ON i.appointment_id = a_inv.appointment_id
+            LEFT JOIN tbl_service_catalog sv_inv ON a_inv.service_id = sv_inv.service_id
+            WHERE p.patient_id = ?
+            ORDER BY COALESCE(p.payment_date, p.created_at) DESC, p.payment_id DESC
+            LIMIT 15
+        ");
+        $rp_stmt->bind_param("i", $patient_id);
+    } else {
+        $rp_stmt = $conn->prepare("
+            SELECT p.payment_id, p.payment_type, p.amount, p.payment_method, p.payment_status,
+                   p.transaction_id, COALESCE(p.payment_date, p.created_at) AS tx_date,
+                   p.invoice_id, p.appointment_id,
+                   COALESCE(i.payment_status, i_apt.payment_status) AS invoice_status,
+                   pt.first_name AS patient_first_name, pt.last_name AS patient_last_name,
+                   COALESCE(sv.service_name, sv_inv.service_name, 'Dental Service') AS service_name
+            FROM tbl_payments p
+            LEFT JOIN tbl_patients pt ON p.patient_id = pt.patient_id
+            LEFT JOIN tbl_appointments a ON p.appointment_id = a.appointment_id
+            LEFT JOIN tbl_service_catalog sv ON a.service_id = sv.service_id
+            LEFT JOIN tbl_invoices i ON p.invoice_id = i.invoice_id
+            LEFT JOIN tbl_invoices i_apt ON p.appointment_id = i_apt.appointment_id
+            LEFT JOIN tbl_appointments a_inv ON i.appointment_id = a_inv.appointment_id
+            LEFT JOIN tbl_service_catalog sv_inv ON a_inv.service_id = sv_inv.service_id
+            ORDER BY COALESCE(p.payment_date, p.created_at) DESC, p.payment_id DESC
+            LIMIT 15
+        ");
+    }
+    if ($rp_stmt) {
+        $rp_stmt->execute();
+        $recent_payments = $rp_stmt->get_result()->fetch_all(MYSQLI_ASSOC);
+        $rp_stmt->close();
+    }
+
     $conn->close();
 } catch (Exception $e) {
     $action_message = "Error fetching data: " . $e->getMessage();
 }
 
-// Output cache prevention meta
-outputCachePreventionMeta();
+$payment_mode_label = paymentModeLabel();
+$discount_action_btn = ($user_type === 'staff')
+    ? '<button type="button" onclick="openDiscountModal()" class="flex items-center gap-2 px-4 py-2 bg-purple-600 hover:bg-purple-700 text-white rounded-lg text-sm font-semibold transition-colors"><span class="material-symbols-outlined text-base">verified</span>Validate Discount ID</button>'
+    : '';
+
+layout_begin(['title' => 'Payments']);
 ?>
-<?php
-$page_title = 'Payments';
-$user_name  = $user_name ?? $admin_name ?? '';
-include ROOT_PATH . '/views/layout/header.php';
-?>
-<div class="flex min-h-screen">
-    <?php include ROOT_PATH . '/views/layout/sidebar_staff.php'; ?>
-    <div class="flex-1 flex flex-col lg:ml-64">
-        <?php include ROOT_PATH . '/views/layout/topbar.php'; ?>
-<main class="flex-grow w-full max-w-[1400px] mx-auto px-6 lg:px-10 py-6 lg:py-10">
 <?php if ($action_message): ?>
-<div class="mb-4">
+<div class="mb-6">
 <?php if (strpos($action_message, 'Error:') === 0): ?>
 <div class="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 px-4 py-3 rounded-lg">
 <p class="text-sm font-medium"><?php echo htmlspecialchars($action_message); ?></p>
@@ -595,21 +729,13 @@ include ROOT_PATH . '/views/layout/header.php';
 <?php endif; ?>
 </div>
 <?php endif; ?>
-<div class="flex flex-wrap gap-2 pb-6 items-center justify-between">
-<div class="flex flex-wrap gap-2 items-center">
-<a class="text-[#4c6c9a] dark:text-slate-400 text-sm font-medium hover:text-primary" href="admin_dashboard.php">Dashboard</a>
-<span class="text-[#4c6c9a] dark:text-slate-400 text-sm font-medium">/</span>
-<a class="text-[#4c6c9a] dark:text-slate-400 text-sm font-medium hover:text-primary" href="payments.php">Payments</a>
-<span class="text-[#4c6c9a] dark:text-slate-400 text-sm font-medium">/</span>
-<span class="text-[#0d131b] dark:text-white text-sm font-medium">New Transaction</span>
-</div>
-<?php if ($user_type === 'staff'): ?>
-<button onclick="openDiscountModal()" class="flex items-center gap-2 px-4 py-2 bg-purple-600 hover:bg-purple-700 text-white rounded-lg text-sm font-medium transition-colors">
-<span class="material-symbols-outlined text-base">verified</span>
-Validate Discount ID
-</button>
-<?php endif; ?>
-</div>
+<?php
+layout_page_heading(
+    'Payments',
+    $user_type === 'staff' ? 'Process invoice payments and validate patient discount IDs.' : 'Select and pay your pending clinic invoices.',
+    $discount_action_btn
+);
+?>
 
 <div class="grid grid-cols-1 lg:grid-cols-12 gap-8">
 <!-- Left Column: Payment Form -->
@@ -672,7 +798,7 @@ Validate Discount ID
 <input type="radio" name="payment_method" value="PayMongo" class="peer sr-only"/>
 <div class="flex flex-col items-center justify-center p-4 rounded-xl border-2 border-[#e7ecf3] dark:border-slate-600 bg-slate-50 dark:bg-slate-800 peer-checked:border-primary peer-checked:bg-primary/5 transition-all hover:bg-slate-100 dark:hover:bg-slate-700">
 <span class="material-symbols-outlined text-2xl mb-2 text-[#4c6c9a] peer-checked:text-primary">account_balance_wallet</span>
-<span class="font-medium text-sm text-[#0d131b] dark:text-white peer-checked:text-primary">PayMongo</span>
+<span class="font-medium text-sm text-[#0d131b] dark:text-white peer-checked:text-primary text-center"><?php echo htmlspecialchars($payment_mode_label); ?></span>
 </div>
 </label>
 </div>
@@ -696,7 +822,7 @@ Validate Discount ID
 <div class="p-4 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg">
 <p class="text-sm text-blue-700 dark:text-blue-400 flex items-start gap-2">
 <span class="material-symbols-outlined text-base mt-0.5">info</span>
-<span>Clicking "Confirm Payment" will redirect to PayMongo checkout page.</span>
+<span>Clicking "Confirm Payment" will redirect to <?php echo htmlspecialchars($payment_mode_label); ?> checkout page.</span>
 </p>
 </div>
 </div>
@@ -711,9 +837,9 @@ Validate Discount ID
 <div class="bg-white dark:bg-[#1a2634] rounded-xl border border-[#e7ecf3] dark:border-slate-700 shadow-sm p-6">
 <div class="flex items-center gap-3 mb-4">
 <span class="material-symbols-outlined text-primary bg-primary/10 p-2 rounded-lg">account_balance_wallet</span>
-<h3 class="text-lg font-bold text-[#0d131b] dark:text-white">Pay with PayMongo</h3>
+<h3 class="text-lg font-bold text-[#0d131b] dark:text-white">Pay with <?php echo htmlspecialchars($payment_mode_label); ?></h3>
 </div>
-<p class="text-sm text-[#4c6c9a] dark:text-slate-400 mb-6">Process your invoices through PayMongo.</p>
+<p class="text-sm text-[#4c6c9a] dark:text-slate-400 mb-6">Process your invoices through <?php echo htmlspecialchars($payment_mode_label); ?>.</p>
 
 <div class="space-y-4">
 <div class="p-4 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg">
@@ -768,8 +894,77 @@ Cancel Transaction
 </div>
 </div>
 </div>
+<!-- Recent Payments & Downpayments -->
+<div class="mt-8 bg-white dark:bg-[#1a2634] rounded-xl border border-[#e7ecf3] dark:border-slate-700 shadow-sm p-6">
+    <div class="flex items-center justify-between mb-4">
+        <div>
+            <h3 class="text-lg font-bold text-[#0d131b] dark:text-white">Recent Payments &amp; Downpayments</h3>
+            <p class="text-xs text-[#4c6c9a] dark:text-slate-400">Shows pending, partial downpayments (balance due), and completed payments.</p>
+        </div>
+        <a href="transaction_history.php" class="text-sm font-semibold text-primary hover:underline">View All &rarr;</a>
+    </div>
+    <?php if (empty($recent_payments)): ?>
+        <p class="text-sm text-[#4c6c9a] dark:text-slate-400 py-4 text-center">No payments recorded yet.</p>
+    <?php else: ?>
+        <div class="overflow-x-auto">
+            <table class="w-full text-left text-sm">
+                <thead>
+                    <tr class="border-b border-[#e7ecf3] dark:border-slate-700 text-xs uppercase text-[#4c6c9a] dark:text-slate-400">
+                        <th class="py-2.5 px-3 font-semibold">Date</th>
+                        <?php if ($user_type === 'staff'): ?><th class="py-2.5 px-3 font-semibold">Patient</th><?php endif; ?>
+                        <th class="py-2.5 px-3 font-semibold">Type</th>
+                        <th class="py-2.5 px-3 font-semibold">Service</th>
+                        <th class="py-2.5 px-3 font-semibold">Method</th>
+                        <th class="py-2.5 px-3 font-semibold text-right">Amount</th>
+                        <th class="py-2.5 px-3 font-semibold">Status</th>
+                        <th class="py-2.5 px-3 font-semibold">Reference</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-[#e7ecf3] dark:divide-slate-700">
+                    <?php foreach ($recent_payments as $rp):
+                        $rpStatus = $rp['payment_status'] ?? 'Pending';
+                        $isPartialDp = ($rp['payment_type'] === 'Downpayment' && $rpStatus === 'Completed' && ($rp['invoice_status'] ?? '') !== 'Paid');
+                        $displayStatus = $isPartialDp ? 'Downpayment (Balance Due)' : $rpStatus;
+                        $badgeClass = match (true) {
+                            $rpStatus === 'Pending' || $rpStatus === 'Pending Verification' => 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400',
+                            $isPartialDp => 'bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-300',
+                            $rpStatus === 'Completed' => 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300',
+                            default => 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400',
+                        };
+                        $isPendingDemo = ($rpStatus === 'Pending' && str_starts_with((string)($rp['transaction_id'] ?? ''), 'DEMO-') && isDemoPaymentMode());
+                    ?>
+                    <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                        <td class="py-2.5 px-3 whitespace-nowrap"><?php echo e(format_date((string)$rp['tx_date'])); ?></td>
+                        <?php if ($user_type === 'staff'): ?>
+                            <td class="py-2.5 px-3 font-medium"><?php echo e(trim(($rp['patient_first_name'] ?? '') . ' ' . ($rp['patient_last_name'] ?? '')) ?: 'N/A'); ?></td>
+                        <?php endif; ?>
+                        <td class="py-2.5 px-3">
+                            <span class="px-2 py-0.5 rounded text-xs font-semibold <?php echo ($rp['payment_type'] === 'Downpayment') ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/30 dark:text-indigo-300' : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'; ?>">
+                                <?php echo e($rp['payment_type']); ?>
+                            </span>
+                        </td>
+                        <td class="py-2.5 px-3"><?php echo e($rp['service_name']); ?></td>
+                        <td class="py-2.5 px-3"><?php echo e($rp['payment_method']); ?></td>
+                        <td class="py-2.5 px-3 text-right font-semibold"><?php echo e(currency($rp['amount'])); ?></td>
+                        <td class="py-2.5 px-3">
+                            <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium <?php echo $badgeClass; ?>">
+                                <?php echo e($displayStatus); ?>
+                            </span>
+                            <?php if ($isPendingDemo): ?>
+                                <a href="payments/demo/checkout.php?payment_id=<?php echo (int)$rp['payment_id']; ?>" class="ml-2 text-xs font-semibold text-primary hover:underline">Resume</a>
+                            <?php endif; ?>
+                        </td>
+                        <td class="py-2.5 px-3 font-mono text-xs text-[#4c6c9a] dark:text-slate-400"><?php echo e($rp['transaction_id'] ?: ('PAY-' . $rp['payment_id'])); ?></td>
+                    </tr>
+                    <?php endforeach; ?>
+                </tbody>
+            </table>
+        </div>
+    <?php endif; ?>
+</div>
+<?php if ($user_type === 'staff'): ?>
 <!-- Discount Validation Modal -->
-<div id="discountModal" class="hidden fixed inset-0 bg-black/50 z-50 flex items-center justify-center p-4" onclick="if(event.target === this) closeDiscountModal();">
+<div id="discountModal" class="fixed inset-0 bg-black/50 z-50 hidden items-center justify-center p-4" onclick="if(event.target === this) closeDiscountModal();">
 <div class="bg-white dark:bg-[#1a2634] rounded-xl shadow-xl max-w-md w-full max-h-[90vh] overflow-y-auto" onclick="event.stopPropagation();">
 <div class="p-6 border-b border-[#e7ecf3] dark:border-slate-700">
 <div class="flex items-center justify-between">
@@ -820,7 +1015,7 @@ Discount Type <span class="text-red-500">*</span>
 <div id="discountIdError" class="hidden mt-1 text-xs text-red-600 dark:text-red-400"></div>
 </div>
 <div class="flex gap-3 pt-4">
-<button type="submit" class="flex-1 bg-primary hover:bg-blue-600 text-white font-bold py-3 px-4 rounded-lg transition-colors">
+<button type="submit" id="discountSubmitBtn" class="flex-1 bg-primary hover:bg-blue-600 text-white font-bold py-3 px-4 rounded-lg transition-colors">
 Save Discount ID
 </button>
 <button type="button" onclick="closeDiscountModal()" class="flex-1 bg-white dark:bg-transparent hover:bg-slate-50 dark:hover:bg-slate-800 text-[#4c6c9a] dark:text-slate-400 font-medium py-3 px-4 rounded-lg border border-[#e7ecf3] dark:border-slate-600 transition-colors">
@@ -831,79 +1026,34 @@ Cancel
 </form>
 </div>
 </div>
-</main>
-        </main><!-- /.main -->
-    </div><!-- /flex-1 -->
-</div><!-- /flex min-h-screen -->
+<?php endif; ?>
+
 <?php ob_start(); ?>
 <script>
-// SAFE SCRIPT BLOCK: UI Functions (Robust against PHP data injection errors)
-function confirmLogout(event) {
-    event.preventDefault();
-    const modal = document.getElementById('confirmModal');
-    const content = document.getElementById('confirmModalContent');
-    if (modal && content) {
-        content.innerHTML = `
-            <div class="flex items-center justify-between mb-4">
-                <h3 class="text-lg font-bold text-[#0d131b] dark:text-white">Log Out?</h3>
-                <button onclick="closeConfirmModal()" class="text-[#4c6c9a] hover:text-[#0d131b] dark:text-slate-400 dark:hover:text-white">
-                    <span class="material-symbols-outlined">close</span>
-                </button>
-            </div>
-            <p class="text-sm text-[#4c6c9a] dark:text-slate-400 mb-4">Are you sure you want to log out?</p>
-            <div class="flex gap-2">
-                <button type="button" onclick="closeConfirmModal()" class="flex-1 rounded-lg border border-[#cfd9e7] dark:border-slate-600 bg-white dark:bg-[#1a2634] text-[#0d131b] dark:text-white py-2 text-sm font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors">
-                    No
-                </button>
-                <a href="logout.php" class="flex-1 rounded-lg bg-red-600 text-white py-2 text-sm font-semibold hover:bg-red-700 transition-colors text-center">
-                    Yes
-                </a>
-            </div>
-        `;
-        modal.classList.remove('hidden');
-        modal.classList.add('flex');
-    }
-}
-
-function closeConfirmModal(event) {
-    if (event && event.target !== event.currentTarget) return;
-    const modal = document.getElementById('confirmModal');
-    if (modal) {
-        modal.classList.add('hidden');
-        modal.classList.remove('flex');
-    }
-}
-
 // Discount modal functions - must be in global scope for onclick handlers
 window.openDiscountModal = function() {
-    console.log('ðŸ”µ openDiscountModal called');
     try {
         const modal = document.getElementById('discountModal');
-        console.log('ðŸ”µ Modal element:', modal);
         if (modal) {
             modal.classList.remove('hidden');
-            console.log('âœ… Modal opened successfully');
-            // Reset form
+            modal.classList.add('flex');
             const patientSelect = document.getElementById('discountPatientSelect');
             const typeSelect = document.getElementById('discountTypeSelect');
             const idInput = document.getElementById('discountIdNumber');
             const idContainer = document.getElementById('discountIdContainer');
             const existingInfo = document.getElementById('existingDiscountInfo');
+            const idError = document.getElementById('discountIdError');
             
             if (patientSelect) patientSelect.value = '';
             if (typeSelect) typeSelect.value = '';
             if (idInput) idInput.value = '';
             if (idContainer) idContainer.classList.add('hidden');
             if (existingInfo) existingInfo.classList.add('hidden');
-        } else {
-            console.error('âŒ Discount modal element not found!');
-            console.error('Available modals:', document.querySelectorAll('[id*="modal"]'));
-            alert('Discount modal not found. Please refresh the page.');
+            if (idError) idError.classList.add('hidden');
+            updateDiscountButtonText();
         }
     } catch (error) {
-        console.error('âŒ Error opening discount modal:', error);
-        console.error('Error stack:', error.stack);
-        alert('Error opening discount validation form. Please refresh the page.');
+        console.error('Error opening discount modal:', error);
     }
 };
 
@@ -912,6 +1062,7 @@ window.closeDiscountModal = function() {
         const modal = document.getElementById('discountModal');
         if (modal) {
             modal.classList.add('hidden');
+            modal.classList.remove('flex');
         }
     } catch (error) {
         console.error('Error closing discount modal:', error);
@@ -948,7 +1099,7 @@ window.updateDiscountPatientInfo = function() {
             existingInfo.classList.remove('hidden');
             existingInfo.classList.add('bg-blue-50', 'dark:bg-blue-900/20', 'border-blue-200', 'dark:border-blue-800');
             existingText.classList.add('text-blue-800', 'dark:text-blue-300');
-            existingText.textContent = 'â„¹ï¸ This patient already has a PWD ID registered: ' + pwdId + '. You can update it below.';
+            existingText.textContent = 'ℹ️ This patient already has a PWD ID registered: ' + pwdId + '. You can update it below.';
             if (discountIdInput) {
                 discountIdInput.value = pwdId;
                 discountIdInput.disabled = false;
@@ -960,7 +1111,7 @@ window.updateDiscountPatientInfo = function() {
             existingInfo.classList.remove('hidden');
             existingInfo.classList.add('bg-blue-50', 'dark:bg-blue-900/20', 'border-blue-200', 'dark:border-blue-800');
             existingText.classList.add('text-blue-800', 'dark:text-blue-300');
-            existingText.textContent = 'â„¹ï¸ This patient already has a Senior Citizen ID registered: ' + seniorId + '. You can update it below.';
+            existingText.textContent = 'ℹ️ This patient already has a Senior Citizen ID registered: ' + seniorId + '. You can update it below.';
             if (discountIdInput) {
                 discountIdInput.value = seniorId;
                 discountIdInput.disabled = false;
@@ -1035,7 +1186,7 @@ window.updateDiscountIdField = function() {
                     }
                     if (existingText) {
                         existingText.classList.add('text-blue-800', 'dark:text-blue-300');
-                        existingText.textContent = 'â„¹ï¸ This patient already has a PWD ID registered: ' + existingPwd + '. You can update it below.';
+                        existingText.textContent = 'ℹ️ This patient already has a PWD ID registered: ' + existingPwd + '. You can update it below.';
                     }
                     discountIdInput.value = existingPwd;
                     discountIdInput.disabled = false;
@@ -1073,7 +1224,7 @@ window.updateDiscountIdField = function() {
                     }
                     if (existingText) {
                         existingText.classList.add('text-blue-800', 'dark:text-blue-300');
-                        existingText.textContent = 'â„¹ï¸ This patient already has a Senior Citizen ID registered: ' + existingSenior + '. You can update it below.';
+                        existingText.textContent = 'ℹ️ This patient already has a Senior Citizen ID registered: ' + existingSenior + '. You can update it below.';
                     }
                     discountIdInput.value = existingSenior;
                     discountIdInput.disabled = false;
@@ -1176,60 +1327,34 @@ function validateDiscountId() {
 // Close modal on Escape key
 document.addEventListener('keydown', function(e) {
     if (e.key === 'Escape') {
-        closeConfirmModal();
         closeDiscountModal();
     }
 });
 </script>
 <script>
-// Immediate element check (before DOMContentLoaded)
-console.log('=== IMMEDIATE ELEMENT CHECK (before DOMContentLoaded) ===');
-console.log('invoiceSearch:', document.getElementById('invoiceSearch'));
-console.log('invoiceDropdown:', document.getElementById('invoiceDropdown'));
-console.log('discountModal:', document.getElementById('discountModal'));
-
-// Invoice data from PHP
 // Invoice data from PHP
 const allInvoices = <?php echo json_encode($unpaid_invoices, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_PARTIAL_OUTPUT_ON_ERROR); ?> || [];
-
-// Debug: Log invoices data (remove in production)
-console.log('=== PAYMENTS PAGE DEBUG ===');
-console.log('allInvoices type:', typeof allInvoices);
-console.log('allInvoices is array:', Array.isArray(allInvoices));
-
-if (typeof allInvoices === 'undefined' || !Array.isArray(allInvoices)) {
-    console.error('âŒ ERROR: allInvoices is not properly initialized!');
-    console.error('Type:', typeof allInvoices);
-    console.error('Value:', allInvoices);
-    console.error('JSON encoding may have failed. Check PHP errors.');
-} else {
-    console.log('âœ… SUCCESS: Invoices loaded:', allInvoices.length);
-    if (allInvoices.length === 0) {
-        console.warn('âš ï¸ WARNING: No unpaid invoices found. Check database query.');
-        console.warn('Possible reasons:');
-        console.warn('1. No invoices with status Unpaid/Partial/NULL');
-        console.warn('2. Database query failed');
-        console.warn('3. JOIN conditions not matching');
-    } else {
-        console.log('âœ… Sample invoice (first one):', allInvoices[0]);
-        console.log('âœ… Invoice IDs:', allInvoices.map(inv => inv.invoice_id));
-        console.log('âœ… Patient names:', allInvoices.map(inv => (inv.patient_first_name || '') + ' ' + (inv.patient_last_name || '')));
-    }
-}
+const paymentModeLabel = <?php echo json_encode($payment_mode_label); ?>;
 
 // Global variables - accessible from anywhere
-let selectedInvoices; // Map of invoice_id -> invoice object (initialized in DOMContentLoaded)
+let selectedInvoices = new Map(); // Map of invoice_id -> invoice object
 
-// Logout confirmation
-// Payment method toggle
+function getActivePaymentMethod() {
+    const selectedRadio = document.querySelector('input[name="payment_method"]:checked');
+    if (selectedRadio) return selectedRadio.value;
+    const hiddenMethod = document.getElementById('formPaymentMethod');
+    return hiddenMethod ? hiddenMethod.value : 'Cash';
+}
+
 document.addEventListener('DOMContentLoaded', function() {
-    console.log('DOM loaded');
-    
     const paymentMethodRadios = document.querySelectorAll('input[name="payment_method"]');
     const cashFields = document.getElementById('cashFields');
     const paymongoFields = document.getElementById('paymongoFields');
     const formPaymentMethod = document.getElementById('formPaymentMethod');
-    
+    const amountReceived = document.getElementById('amountReceived');
+    const changeAmount = document.getElementById('changeAmount');
+    const formAmount = document.getElementById('formAmount');
+
     if (paymentMethodRadios.length > 0) {
         paymentMethodRadios.forEach(radio => {
             radio.addEventListener('change', function() {
@@ -1237,355 +1362,199 @@ document.addEventListener('DOMContentLoaded', function() {
                     if (cashFields) cashFields.classList.remove('hidden');
                     if (paymongoFields) paymongoFields.classList.add('hidden');
                     if (formPaymentMethod) formPaymentMethod.value = 'Cash';
-                    // Clear amount received for manual entry
-                    const amountReceivedField = document.getElementById('amountReceived');
-                    if (amountReceivedField) {
-                        amountReceivedField.value = '';
-                    }
+                    if (amountReceived) amountReceived.value = '';
                 } else if (this.value === 'PayMongo') {
                     if (cashFields) cashFields.classList.add('hidden');
                     if (paymongoFields) paymongoFields.classList.remove('hidden');
                     if (formPaymentMethod) formPaymentMethod.value = 'PayMongo';
-                    // For PayMongo, no additional fields needed
                 }
+                window.updatePaymentDetailsDisplay();
             });
         });
     }
-    
-    // Invoice search functionality - now supports multiple selection
-    // Try to get elements with retry mechanism
-    let invoiceSearch = document.getElementById('invoiceSearch');
-    let invoiceDropdown = document.getElementById('invoiceDropdown');
-    
-    console.log('ðŸ” Initial element check:');
-    console.log('  invoiceSearch:', invoiceSearch ? 'FOUND' : 'NOT FOUND');
-    console.log('  invoiceDropdown:', invoiceDropdown ? 'FOUND' : 'NOT FOUND');
-    
-    // If elements not found, wait a bit and try again (in case of slow rendering)
-    if (!invoiceSearch || !invoiceDropdown) {
-        console.warn('âš ï¸ Elements not found immediately, retrying in 100ms...');
-        setTimeout(() => {
-            invoiceSearch = document.getElementById('invoiceSearch');
-            invoiceDropdown = document.getElementById('invoiceDropdown');
-            console.log('ðŸ” Retry element check:');
-            console.log('  invoiceSearch:', invoiceSearch ? 'FOUND' : 'NOT FOUND');
-            console.log('  invoiceDropdown:', invoiceDropdown ? 'FOUND' : 'NOT FOUND');
-            
-            if (!invoiceSearch || !invoiceDropdown) {
-                console.error('âŒ CRITICAL ERROR: invoiceSearch or invoiceDropdown still not found after retry!');
-                console.error('invoiceSearch:', invoiceSearch);
-                console.error('invoiceDropdown:', invoiceDropdown);
-                console.error('Available elements with "invoice" in ID:');
-                const allElements = document.querySelectorAll('[id*="invoice"]');
-                console.log('Found', allElements.length, 'elements with "invoice" in ID:');
-                allElements.forEach(el => console.log('  -', el.id, el.tagName, el));
-                console.error('ðŸ’¡ Check if the HTML elements exist in the page source');
-                return; // Exit early if elements still not found
-            } else {
-                console.log('âœ… Elements found on retry, setting up search...');
-                setupInvoiceSearch(); // Call setup function
+
+    const invoiceSearch = document.getElementById('invoiceSearch');
+    const invoiceDropdown = document.getElementById('invoiceDropdown');
+
+    function displayInvoiceOptions(invoices) {
+        if (!invoiceDropdown) return;
+        invoiceDropdown.innerHTML = '';
+
+        invoices.forEach((inv) => {
+            if (!inv.invoice_id) return;
+            let invoiceIdStr = '';
+            try {
+                const invoiceYear = inv.generated_at ? new Date(inv.generated_at).getFullYear() : '';
+                const padding = String(inv.invoice_id).padStart(3, '0');
+                invoiceIdStr = invoiceYear ? `INV-${invoiceYear}-${padding}` : `INV-${padding}`;
+            } catch (dateError) {
+                invoiceIdStr = 'INV-' + String(inv.invoice_id).padStart(3, '0');
             }
-        }, 100);
-    } else {
-        console.log('âœ… Elements found immediately, setting up search...');
-        setupInvoiceSearch(); // Call setup function immediately
-    }
-    
-    function setupInvoiceSearch() {
-        // Get elements again inside function to ensure they're in scope
-        const invoiceSearch = document.getElementById('invoiceSearch');
-        const invoiceDropdown = document.getElementById('invoiceDropdown');
-        const invoiceIdsContainer = document.getElementById('invoiceIdsContainer');
-        const selectedInvoicesDiv = document.getElementById('selectedInvoices');
-        const selectedInvoicesList = document.getElementById('selectedInvoicesList');
-        const invoicePreviewContent = document.getElementById('invoicePreviewContent');
-        const invoiceIdDisplay = document.getElementById('invoiceIdDisplay');
-        const invoiceStatusBadge = document.getElementById('invoiceStatusBadge');
-        const confirmPaymentBtn = document.getElementById('confirmPaymentBtn');
-        const selectedCountSpan = document.getElementById('selectedCount');
-        const amountReceived = document.getElementById('amountReceived');
-        const changeAmount = document.getElementById('changeAmount');
-        const formAmount = document.getElementById('formAmount');
-        
-        // Initialize selected invoices Map (assign to global variable declared at top)
-        selectedInvoices = new Map(); // Map of invoice_id -> invoice object
-        
-        console.log('âœ… All DOM elements found, setting up search...');
-        console.log('âœ… invoiceSearch element:', invoiceSearch);
-        console.log('âœ… invoiceDropdown element:', invoiceDropdown);
-    
-        if (invoiceSearch && invoiceDropdown) {
-        // Helper function to display invoice options in dropdown
-        // Defined as function declaration for hoisting and scope safety
-        function displayInvoiceOptions(invoices) {
-            console.log('ðŸ“‹ displayInvoiceOptions called with', invoices.length, 'invoices');
-            const invoiceDropdown = document.getElementById('invoiceDropdown');
-            
-            if (!invoiceDropdown) {
-                console.error('âŒ ERROR: invoiceDropdown element not found in displayInvoiceOptions!');
-                return;
-            }
-            
-            invoiceDropdown.innerHTML = '';
-            
-            let createdCount = 0;
-            invoices.forEach((inv, index) => {
-                try {
-                    let invoiceIdStr = '';
-                    if (inv.invoice_id) {
-                        try {
-                            const invoiceYear = inv.generated_at ? new Date(inv.generated_at).getFullYear() : '';
-                            const padding = String(inv.invoice_id).padStart(3, '0');
-                            invoiceIdStr = invoiceYear ? `INV-${invoiceYear}-${padding}` : `INV-${padding}`;
-                        } catch (dateError) {
-                            invoiceIdStr = 'INV-' + String(inv.invoice_id).padStart(3, '0');
-                        }
-                    } else {
-                        return; // Skip if missing invoice_id
-                    }
-                    
-                    const firstName = (inv.patient_first_name || '').toString();
-                    const lastName = (inv.patient_last_name || '').toString();
-                    const patientName = (firstName + ' ' + lastName).trim() || 'Unknown Patient';
-                    const amount = parseFloat(inv.total_amount || 0).toFixed(2);
-                    
-                    const option = document.createElement('div');
-                    option.className = 'px-4 py-2 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer text-sm text-[#0d131b] dark:text-white flex items-center gap-2';
-                    
-                    const checkbox = document.createElement('input');
-                    checkbox.type = 'checkbox';
-                    checkbox.className = 'w-4 h-4 text-primary border-gray-300 rounded focus:ring-primary';
-                    checkbox.checked = selectedInvoices && selectedInvoices.has(inv.invoice_id);
-                    
-                    const label = document.createElement('span');
-                    label.textContent = invoiceIdStr + ' - ' + patientName + ' (â‚±' + amount + ')';
-                    
-                    option.appendChild(checkbox);
-                    option.appendChild(label);
-                    
-                    // Prevent label click from checking twice if label wraps checkbox
-                    option.addEventListener('click', function(e) {
-                         if (e.target !== checkbox) {
-                             e.preventDefault();
-                             checkbox.checked = !checkbox.checked;
-                             window.toggleInvoiceSelection(inv, checkbox.checked);
-                         }
-                    });
-                     // Also handle direct checkbox click
-                    checkbox.addEventListener('change', function(e) {
-                         window.toggleInvoiceSelection(inv, checkbox.checked);
-                    });
-                    
-                    invoiceDropdown.appendChild(option);
-                    createdCount++;
-                } catch (error) {
-                    console.error('âŒ Error creating invoice option:', error);
+
+            const firstName = (inv.patient_first_name || '').toString();
+            const lastName = (inv.patient_last_name || '').toString();
+            const patientName = (firstName + ' ' + lastName).trim() || 'Unknown Patient';
+            const amount = parseFloat(inv.total_amount || 0).toFixed(2);
+
+            const option = document.createElement('div');
+            option.className = 'px-4 py-2 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer text-sm text-[#0d131b] dark:text-white flex items-center gap-2';
+
+            const checkbox = document.createElement('input');
+            checkbox.type = 'checkbox';
+            checkbox.className = 'w-4 h-4 text-primary border-gray-300 rounded focus:ring-primary';
+            checkbox.checked = selectedInvoices.has(inv.invoice_id);
+
+            const label = document.createElement('span');
+            label.textContent = invoiceIdStr + ' - ' + patientName + ' (₱' + amount + ')';
+
+            option.appendChild(checkbox);
+            option.appendChild(label);
+
+            option.addEventListener('click', function(e) {
+                if (e.target !== checkbox) {
+                    e.preventDefault();
+                    checkbox.checked = !checkbox.checked;
+                    window.toggleInvoiceSelection(inv, checkbox.checked);
                 }
             });
-            
+            checkbox.addEventListener('change', function() {
+                window.toggleInvoiceSelection(inv, checkbox.checked);
+            });
+
+            invoiceDropdown.appendChild(option);
+        });
+
+        invoiceDropdown.classList.remove('hidden');
+    }
+
+    const updateDropdown = function(searchTerm = '') {
+        if (!invoiceDropdown) return;
+        if (!Array.isArray(allInvoices)) {
+            invoiceDropdown.innerHTML = '<div class="px-4 py-3 text-sm text-red-500">Error loading invoices. Please refresh.</div>';
             invoiceDropdown.classList.remove('hidden');
+            return;
         }
 
-        console.log('Setting up search listener');
-        
-        // Direct function to show dropdown content
-        const updateDropdown = function(searchTerm = '') {
-            // Check if allInvoices is available and is an array
-            if (typeof allInvoices === 'undefined' || !Array.isArray(allInvoices)) {
-                console.error('âŒ ERROR: allInvoices is not available or not an array!');
-                invoiceDropdown.innerHTML = '<div class="px-4 py-3 text-sm text-red-500">Error loading invoices. Please refresh.</div>';
-                invoiceDropdown.classList.remove('hidden');
-                return;
+        const available = allInvoices.filter(inv => {
+            if (selectedInvoices.has(inv.invoice_id)) {
+                return false;
             }
-            
-            // Filter invoices (exclude already selected ones)
-            const available = allInvoices.filter(inv => {
-                // Skip if already selected
-                if (selectedInvoices && selectedInvoices.has(inv.invoice_id)) {
-                    return false;
-                }
-                
-                // If search term is empty, show all non-selected
-                if (searchTerm === '') {
-                    return true;
-                }
-                
-                try {
-                    // Handle null/undefined patient names
-                    const firstName = (inv.patient_first_name || '').toString();
-                    const lastName = (inv.patient_last_name || '').toString();
-                    const patientName = (firstName + ' ' + lastName).trim().toLowerCase();
-                    
-                    // Build invoice ID string
-                    let invoiceIdStr = '';
-                    if (inv.invoice_id) {
-                        // Simple ID check for search
-                        invoiceIdStr = String(inv.invoice_id);
-                        // Also check formatted ID
-                        const invoiceYear = inv.generated_at ? new Date(inv.generated_at).getFullYear() : '';
-                        const formattedId = 'INV-' + (invoiceYear ? invoiceYear + '-' : '') + String(inv.invoice_id).padStart(3, '0');
-                        
-                        if (formattedId.toLowerCase().includes(searchTerm)) return true;
-                    }
-                    
-                    const searchText = (invoiceIdStr.toLowerCase() + ' ' + patientName).trim();
-                    return searchText.includes(searchTerm);
-                } catch (error) {
-                    console.error('Error filtering invoice:', error);
-                    return false;
-                }
-            });
-            
-            if (available.length > 0) {
-                displayInvoiceOptions(available);
-            } else {
-                if (searchTerm === '') {
-                    invoiceDropdown.innerHTML = '<div class="px-4 py-3 text-sm text-[#4c6c9a] dark:text-slate-400">No unpaid invoices found.</div>';
-                } else {
-                    invoiceDropdown.innerHTML = '<div class="px-4 py-3 text-sm text-[#4c6c9a] dark:text-slate-400">No matching invoices found.</div>';
-                }
-                invoiceDropdown.classList.remove('hidden');
+            if (searchTerm === '') {
+                return true;
             }
-        };
+            try {
+                const firstName = (inv.patient_first_name || '').toString();
+                const lastName = (inv.patient_last_name || '').toString();
+                const patientName = (firstName + ' ' + lastName).trim().toLowerCase();
 
-        invoiceSearch.addEventListener('focus', function(e) {
-            console.log('ðŸ” Focus event triggered');
+                let invoiceIdStr = '';
+                if (inv.invoice_id) {
+                    invoiceIdStr = String(inv.invoice_id);
+                    const invoiceYear = inv.generated_at ? new Date(inv.generated_at).getFullYear() : '';
+                    const formattedId = 'INV-' + (invoiceYear ? invoiceYear + '-' : '') + String(inv.invoice_id).padStart(3, '0');
+                    if (formattedId.toLowerCase().includes(searchTerm)) return true;
+                }
+
+                const searchText = (invoiceIdStr.toLowerCase() + ' ' + patientName).trim();
+                return searchText.includes(searchTerm);
+            } catch (error) {
+                return false;
+            }
+        });
+
+        if (available.length > 0) {
+            displayInvoiceOptions(available);
+        } else {
+            invoiceDropdown.innerHTML = searchTerm === ''
+                ? '<div class="px-4 py-3 text-sm text-[#4c6c9a] dark:text-slate-400">No unpaid invoices found.</div>'
+                : '<div class="px-4 py-3 text-sm text-[#4c6c9a] dark:text-slate-400">No matching invoices found.</div>';
+            invoiceDropdown.classList.remove('hidden');
+        }
+    };
+
+    if (invoiceSearch && invoiceDropdown) {
+        invoiceSearch.addEventListener('focus', function() {
             updateDropdown(this.value.toLowerCase().trim());
         });
 
-        invoiceSearch.addEventListener('click', function(e) {
-             console.log('ðŸ” Click event triggered');
-             updateDropdown(this.value.toLowerCase().trim());
+        invoiceSearch.addEventListener('click', function() {
+            updateDropdown(this.value.toLowerCase().trim());
         });
 
         invoiceSearch.addEventListener('input', function(e) {
-            const searchTerm = e.target.value.toLowerCase().trim();
-            console.log('ðŸ” Search input:', searchTerm);
-            updateDropdown(searchTerm);
+            updateDropdown(e.target.value.toLowerCase().trim());
         });
-        
 
-            // Close dropdown when clicking outside
-            document.addEventListener('click', function(e) {
-                if (invoiceSearch && invoiceDropdown && !invoiceSearch.contains(e.target) && !invoiceDropdown.contains(e.target)) {
-                    invoiceDropdown.classList.add('hidden');
-                }
-            });
-        } else {
-            console.error('âŒ invoiceSearch or invoiceDropdown element is null, cannot setup search');
-            console.error('invoiceSearch:', invoiceSearch);
-            console.error('invoiceDropdown:', invoiceDropdown);
-        }
+        document.addEventListener('click', function(e) {
+            if (!invoiceSearch.contains(e.target) && !invoiceDropdown.contains(e.target)) {
+                invoiceDropdown.classList.add('hidden');
+            }
+        });
     }
-    
+
     // Toggle invoice selection (add/remove from selected list)
     window.toggleInvoiceSelection = function(inv, isSelected) {
-        console.log('ðŸ”„ toggleInvoiceSelection called:', {
-            invoice_id: inv.invoice_id,
-            patient: inv.patient_first_name + ' ' + inv.patient_last_name,
-            isSelected: isSelected
-        });
-        
-        if (!selectedInvoices) {
-            console.error('âŒ selectedInvoices Map is not initialized!');
-            return;
-        }
-        
         if (isSelected) {
             selectedInvoices.set(inv.invoice_id, inv);
-            console.log('âœ… Added invoice to selection. Total selected:', selectedInvoices.size);
         } else {
             selectedInvoices.delete(inv.invoice_id);
-            console.log('âœ… Removed invoice from selection. Total selected:', selectedInvoices.size);
         }
-        
-        console.log('ðŸ“‹ Calling update functions...');
-        if (typeof window.updateSelectedInvoicesDisplay === 'function') {
-            window.updateSelectedInvoicesDisplay();
-        } else {
-            console.error('âŒ updateSelectedInvoicesDisplay is not defined!');
-        }
-        
-        if (typeof window.updateInvoicePreview === 'function') {
-            window.updateInvoicePreview();
-        } else {
-            console.error('âŒ updateInvoicePreview is not defined!');
-        }
-        
-        if (typeof window.updateFormInputs === 'function') {
-            window.updateFormInputs();
-        } else {
-            console.error('âŒ updateFormInputs is not defined!');
-        }
+        window.updateSelectedInvoicesDisplay();
+        window.updateInvoicePreview();
+        window.updateFormInputs();
     };
-    
+
     // Update selected invoices display
     window.updateSelectedInvoicesDisplay = function() {
-        // Get elements fresh each time to avoid scope issues
         const selectedInvoicesDiv = document.getElementById('selectedInvoices');
         const selectedInvoicesList = document.getElementById('selectedInvoicesList');
-        
-        if (!selectedInvoicesDiv || !selectedInvoicesList) {
-            console.error('âŒ Required elements not found:', {
-                selectedInvoicesDiv: !!selectedInvoicesDiv,
-                selectedInvoicesList: !!selectedInvoicesList
-            });
-            return;
-        }
-        
+        if (!selectedInvoicesDiv || !selectedInvoicesList) return;
+
         if (selectedInvoices.size === 0) {
             selectedInvoicesDiv.classList.add('hidden');
             return;
         }
-        
+
         selectedInvoicesDiv.classList.remove('hidden');
         selectedInvoicesList.innerHTML = '';
-        
+
         let totalAmount = 0;
         selectedInvoices.forEach((inv, invoiceId) => {
             const invoiceIdStr = 'INV-' + new Date(inv.generated_at).getFullYear() + '-' + String(inv.invoice_id).padStart(3, '0');
-            const patientName = inv.patient_first_name + ' ' + inv.patient_last_name;
+            const patientName = (inv.patient_first_name || '') + ' ' + (inv.patient_last_name || '');
             const amount = parseFloat(inv.total_amount) || 0;
             totalAmount += amount;
-            
+
             const item = document.createElement('div');
             item.className = 'flex items-center justify-between p-2 bg-slate-50 dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-700';
             item.innerHTML = `
                 <div class="flex items-center gap-2">
-                    <button onclick="removeInvoice(${invoiceId})" class="text-red-500 hover:text-red-700" title="Remove">
+                    <button type="button" onclick="removeInvoice(${invoiceId})" class="text-red-500 hover:text-red-700" title="Remove">
                         <span class="material-symbols-outlined text-sm">close</span>
                     </button>
                     <span class="text-sm font-medium text-[#0d131b] dark:text-white">${invoiceIdStr}</span>
-                    <span class="text-xs text-[#4c6c9a]">${patientName}</span>
+                    <span class="text-xs text-[#4c6c9a]">${patientName.trim()}</span>
                 </div>
-                <span class="text-sm font-bold text-primary">â‚±${amount.toFixed(2)}</span>
+                <span class="text-sm font-bold text-primary">₱${amount.toFixed(2)}</span>
             `;
             selectedInvoicesList.appendChild(item);
         });
-        
-        // Update total
+
         const totalItem = document.createElement('div');
         totalItem.className = 'mt-2 pt-2 border-t border-slate-200 dark:border-slate-700 flex items-center justify-between';
         totalItem.innerHTML = `
             <span class="text-sm font-bold text-[#0d131b] dark:text-white">Total:</span>
-            <span class="text-lg font-bold text-primary">â‚±${totalAmount.toFixed(2)}</span>
+            <span class="text-lg font-bold text-primary">₱${totalAmount.toFixed(2)}</span>
         `;
         selectedInvoicesList.appendChild(totalItem);
     };
-    
+
     // Update transaction breakdown in real-time
     window.updateTransactionBreakdown = function() {
         if (selectedInvoices.size === 0) return;
-        
+
         const firstInvoice = Array.from(selectedInvoices.values())[0];
-        const discountTypeSelect = document.getElementById('discountType');
-        const pwdIdInput = document.getElementById('pwdIdNumber');
-        const seniorIdInput = document.getElementById('seniorCitizenIdNumber');
-        
-        // Get discount type from dropdown
-        const discountType = discountTypeSelect ? discountTypeSelect.value : '';
-        
-        // Calculate totals
+
         let originalTotal = 0;
         let totalDownpayment = 0;
         selectedInvoices.forEach((inv) => {
@@ -1593,60 +1562,52 @@ document.addEventListener('DOMContentLoaded', function() {
             originalTotal += appointmentPrice;
             totalDownpayment += parseFloat(inv.total_downpayment) || 0;
         });
-        
-        // Automatically apply discount if patient has registered discount ID
+
         let discountPercentage = 0;
         let discountTypeName = '';
-        
+
         if (firstInvoice.pwd_id_number) {
-            // Auto-apply PWD discount if patient has registered PWD ID
             discountPercentage = 0.20;
             discountTypeName = 'PWD';
         } else if (firstInvoice.senior_citizen_id_number) {
-            // Auto-apply Senior Citizen discount if patient has registered Senior Citizen ID
             discountPercentage = 0.20;
             discountTypeName = 'Senior Citizen';
         }
-        
-        // Calculate remaining balance before discount
+
         const balanceBeforeDiscount = Math.max(0, originalTotal - totalDownpayment);
-        
-        // Apply discount to remaining balance (not original total)
         const discountAmount = balanceBeforeDiscount * discountPercentage;
         const remainingBalance = Math.max(0, balanceBeforeDiscount - discountAmount);
-        const totalPaid = totalDownpayment;
-        
-        // Update breakdown display
+
         const breakdownHtml = `
             <div class="mt-4 pt-4 border-t border-[#e7ecf3] dark:border-slate-700">
                 <p class="text-xs font-semibold text-[#4c6c9a] dark:text-slate-400 uppercase tracking-wide mb-3">Transaction Breakdown</p>
                 <div class="space-y-2 text-sm">
                     <div class="flex justify-between">
                         <span class="text-[#4c6c9a] dark:text-slate-400">Total Amount:</span>
-                        <span class="text-[#0d131b] dark:text-white font-medium">â‚± ${originalTotal.toFixed(2)}</span>
+                        <span class="text-[#0d131b] dark:text-white font-medium">₱ ${originalTotal.toFixed(2)}</span>
                     </div>
                     <div class="flex justify-between">
                         <span class="text-[#4c6c9a] dark:text-slate-400">Downpayment Paid:</span>
-                        <span class="text-[#0d131b] dark:text-white font-medium">â‚± ${totalDownpayment.toFixed(2)}</span>
+                        <span class="text-[#0d131b] dark:text-white font-medium">₱ ${totalDownpayment.toFixed(2)}</span>
                     </div>
                     <div class="flex justify-between border-t border-[#e7ecf3] dark:border-slate-700 pt-2">
                         <span class="text-[#0d131b] dark:text-white font-semibold">Balance Before Discount:</span>
-                        <span class="text-[#0d131b] dark:text-white font-bold">â‚± ${balanceBeforeDiscount.toFixed(2)}</span>
+                        <span class="text-[#0d131b] dark:text-white font-bold">₱ ${balanceBeforeDiscount.toFixed(2)}</span>
                     </div>
                     ${discountPercentage > 0 && discountAmount > 0 ? `
                     <div class="flex justify-between text-green-600 dark:text-green-400">
                         <span>${discountTypeName} Discount (${(discountPercentage * 100).toFixed(0)}%):</span>
-                        <span class="font-medium">-â‚± ${discountAmount.toFixed(2)}</span>
+                        <span class="font-medium">-₱ ${discountAmount.toFixed(2)}</span>
                     </div>
                     ` : `
                     <div class="flex justify-between">
                         <span class="text-[#4c6c9a] dark:text-slate-400">Discounts Applied:</span>
-                        <span class="text-[#0d131b] dark:text-white font-medium">â‚± 0.00</span>
+                        <span class="text-[#0d131b] dark:text-white font-medium">₱ 0.00</span>
                     </div>
                     `}
                     <div class="flex justify-between border-t border-[#e7ecf3] dark:border-slate-700 pt-2">
                         <span class="text-[#0d131b] dark:text-white font-semibold">Remaining Balance to Pay:</span>
-                        <span class="text-primary font-bold text-lg">â‚± ${remainingBalance.toFixed(2)}</span>
+                        <span class="text-primary font-bold text-lg">₱ ${remainingBalance.toFixed(2)}</span>
                     </div>
                 </div>
             </div>
@@ -1657,105 +1618,97 @@ document.addEventListener('DOMContentLoaded', function() {
                         <span class="text-[#4c6c9a] dark:text-slate-400">Payment Method:</span>
                         <span class="text-[#0d131b] dark:text-white font-medium" id="paymentMethodDisplay">Cash</span>
                     </div>
-                    <div class="flex justify-between">
+                    <div class="flex justify-between" id="amountReceivedRow">
                         <span class="text-[#4c6c9a] dark:text-slate-400">Amount Received:</span>
-                        <span class="text-[#0d131b] dark:text-white font-medium" id="amountReceivedDisplay">â‚± 0.00</span>
+                        <span class="text-[#0d131b] dark:text-white font-medium" id="amountReceivedDisplay">₱ 0.00</span>
                     </div>
-                    <div class="flex justify-between">
+                    <div class="flex justify-between" id="changeAmountRow">
                         <span class="text-[#4c6c9a] dark:text-slate-400">Change:</span>
-                        <span class="text-[#0d131b] dark:text-white font-medium" id="changeAmountDisplay">â‚± 0.00</span>
+                        <span class="text-[#0d131b] dark:text-white font-medium" id="changeAmountDisplay">₱ 0.00</span>
                     </div>
                 </div>
             </div>
         `;
-        
-        // Insert or update breakdown in invoice preview
-        let breakdownDiv = document.getElementById('transactionBreakdown');
+
+        const breakdownDiv = document.getElementById('transactionBreakdown');
         if (breakdownDiv) {
             breakdownDiv.innerHTML = breakdownHtml;
-        } else {
-            // If breakdown div doesn't exist yet, it will be created in updateInvoicePreview
-            // Store breakdown HTML to insert later
-            window.pendingBreakdownHtml = breakdownHtml;
         }
-        
-        // Update form amount with remaining balance
-        const formAmount = document.getElementById('formAmount');
+
         if (formAmount) {
             formAmount.value = remainingBalance.toFixed(2);
         }
-        
-        // Don't auto-fill amount received - let user enter it manually
     };
-    
+
     // Update invoice preview (shows combined view for multiple invoices)
     window.updateInvoicePreview = function() {
-        if (!invoicePreviewContent || !invoiceIdDisplay) {
-            console.error('âŒ Required elements not found for invoice preview');
-            return;
-        }
-        
+        const invoicePreviewContent = document.getElementById('invoicePreviewContent');
+        const invoiceIdDisplay = document.getElementById('invoiceIdDisplay');
+        const invoiceStatusBadge = document.getElementById('invoiceStatusBadge');
+        const confirmPaymentBtn = document.getElementById('confirmPaymentBtn');
+
+        if (!invoicePreviewContent || !invoiceIdDisplay) return;
+
         if (selectedInvoices.size === 0) {
             invoicePreviewContent.innerHTML = '<p class="text-center text-[#4c6c9a] dark:text-slate-400 py-8">Select invoice(s) to view details</p>';
             invoiceIdDisplay.textContent = '#---';
-            invoiceStatusBadge.classList.add('hidden');
-            confirmPaymentBtn.disabled = true;
-            // Hide discount section
-            const discountSection = document.getElementById('discountVerificationSection');
-            if (discountSection) discountSection.classList.add('hidden');
+            if (invoiceStatusBadge) invoiceStatusBadge.classList.add('hidden');
+            if (confirmPaymentBtn) confirmPaymentBtn.disabled = true;
             return;
         }
-        
+
         let totalAmount = 0;
         let patientNames = new Set();
         let invoiceIds = [];
-        
+
         selectedInvoices.forEach((inv) => {
             const invoiceIdStr = 'INV-' + new Date(inv.generated_at).getFullYear() + '-' + String(inv.invoice_id).padStart(3, '0');
             invoiceIds.push(invoiceIdStr);
-            patientNames.add(inv.patient_first_name + ' ' + inv.patient_last_name);
+            patientNames.add(((inv.patient_first_name || '') + ' ' + (inv.patient_last_name || '')).trim());
             totalAmount += parseFloat(inv.total_amount) || 0;
         });
-        
+
         invoiceIdDisplay.textContent = selectedInvoices.size === 1 ? '#' + invoiceIds[0] : `#${selectedInvoices.size} Invoices`;
-        invoiceStatusBadge.classList.remove('hidden');
-        
-        // Don't auto-fill amount received - let user enter it manually
-        // Only set the form amount (hidden field) to the total
-        formAmount.value = totalAmount.toFixed(2);
-        
-        // Build preview content
+        if (invoiceStatusBadge) invoiceStatusBadge.classList.remove('hidden');
+
+        if (formAmount) {
+            formAmount.value = totalAmount.toFixed(2);
+        }
+
         let servicesHtml = '';
         selectedInvoices.forEach((inv) => {
             const serviceName = inv.service_name || 'Appointment';
-            const totalAmount = parseFloat(inv.total_amount) || 0;
+            const invTotal = parseFloat(inv.total_amount) || 0;
             const servicePrice = parseFloat(inv.service_price) || parseFloat(inv.appointment_price) || 0;
-            const additionalCharge = totalAmount - servicePrice;
-            
+            const additionalCharge = invTotal - servicePrice;
+
             servicesHtml += `
                 <div class="space-y-1 py-2">
                     <div class="flex justify-between items-center text-sm">
-                    <span class="text-[#0d131b] dark:text-slate-200">${serviceName}</span>
-                        <span class="text-[#0d131b] dark:text-slate-200 font-medium">â‚± ${servicePrice.toFixed(2)}</span>
+                        <span class="text-[#0d131b] dark:text-slate-200">${serviceName}</span>
+                        <span class="text-[#0d131b] dark:text-slate-200 font-medium">₱ ${servicePrice.toFixed(2)}</span>
                     </div>
                     ${additionalCharge > 0 ? `
                     <div class="flex justify-between items-center text-xs pl-4 text-[#4c6c9a] dark:text-slate-400">
                         <span>Additional Charges:</span>
-                        <span class="font-medium">â‚± ${additionalCharge.toFixed(2)}</span>
+                        <span class="font-medium">₱ ${additionalCharge.toFixed(2)}</span>
                     </div>
                     ` : ''}
                     <div class="flex justify-between items-center text-sm pt-1 border-t border-[#e7ecf3] dark:border-slate-700">
                         <span class="text-[#0d131b] dark:text-slate-200 font-semibold">Subtotal:</span>
-                        <span class="text-[#0d131b] dark:text-slate-200 font-bold">â‚± ${totalAmount.toFixed(2)}</span>
+                        <span class="text-[#0d131b] dark:text-slate-200 font-bold">₱ ${invTotal.toFixed(2)}</span>
                     </div>
                 </div>
             `;
         });
-        
+
+        const firstInv = selectedInvoices.values().next().value;
+        const initials = ((firstInv.patient_first_name || 'P').charAt(0) + (firstInv.patient_last_name || '').charAt(0)).toUpperCase();
+
         invoicePreviewContent.innerHTML = `
             <div class="flex items-center gap-3 mb-4 pb-4 border-b border-[#e7ecf3] dark:border-slate-700">
                 <div class="size-10 rounded-full bg-blue-100 dark:bg-blue-900 flex items-center justify-center text-primary font-bold">
-                    ${selectedInvoices.size > 1 ? selectedInvoices.size : (selectedInvoices.values().next().value.patient_first_name.charAt(0) + selectedInvoices.values().next().value.patient_last_name.charAt(0)).toUpperCase()}
+                    ${selectedInvoices.size > 1 ? selectedInvoices.size : initials}
                 </div>
                 <div>
                     <p class="text-sm font-semibold text-[#0d131b] dark:text-white">${Array.from(patientNames).join(', ')}</p>
@@ -1763,33 +1716,22 @@ document.addEventListener('DOMContentLoaded', function() {
                 </div>
             </div>
             ${servicesHtml}
-            <div id="transactionBreakdown">
-                <!-- Transaction breakdown will be inserted here by updateTransactionBreakdown() -->
-            </div>
+            <div id="transactionBreakdown"></div>
         `;
-        
-        // Update breakdown (will auto-apply discount if patient has one)
+
         window.updateTransactionBreakdown();
-        
-        // Update payment details display
-        setTimeout(() => {
-            window.updatePaymentDetailsDisplay();
-        }, 100);
-        
-        // Enable confirm button
-        const confirmPaymentBtn = document.getElementById('confirmPaymentBtn');
+        window.updatePaymentDetailsDisplay();
+
         if (confirmPaymentBtn) {
             confirmPaymentBtn.disabled = false;
         }
     };
-    
+
     // Update form hidden inputs
     window.updateFormInputs = function() {
-        if (!invoiceIdsContainer) {
-            console.error('âŒ invoiceIdsContainer not found');
-            return;
-        }
-        
+        const invoiceIdsContainer = document.getElementById('invoiceIdsContainer');
+        if (!invoiceIdsContainer) return;
+
         invoiceIdsContainer.innerHTML = '';
         selectedInvoices.forEach((inv, invoiceId) => {
             const input = document.createElement('input');
@@ -1798,124 +1740,103 @@ document.addEventListener('DOMContentLoaded', function() {
             input.value = invoiceId;
             invoiceIdsContainer.appendChild(input);
         });
-        
-        // Update selected count - get element each time to avoid scope issues
+
         const selectedCountSpan = document.getElementById('selectedCount');
         if (selectedCountSpan) {
             selectedCountSpan.textContent = selectedInvoices.size;
         }
-        
-        // Calculate total amount
+
         let totalAmount = 0;
         selectedInvoices.forEach((inv) => {
             totalAmount += parseFloat(inv.total_amount) || 0;
         });
-        const formAmount = document.getElementById('formAmount');
         if (formAmount) {
             formAmount.value = totalAmount.toFixed(2);
         }
     };
-    
-    // Display invoice details (kept for backward compatibility, but now uses updateInvoicePreview)
+
     window.displayInvoiceDetails = function(inv) {
         window.toggleInvoiceSelection(inv, true);
     };
-    
+
     // Calculate change for cash payments (for multiple invoices) and update display
     if (amountReceived) {
         amountReceived.addEventListener('input', function() {
-            // Get remaining balance from breakdown (after discount)
             const remainingBalanceText = document.querySelector('#transactionBreakdown .text-primary.font-bold.text-lg');
             let totalDue = 0;
             if (remainingBalanceText) {
-                const balanceText = remainingBalanceText.textContent.replace(/[â‚±,\s]/g, '');
+                const balanceText = remainingBalanceText.textContent.replace(/[₱,\s]/g, '');
                 totalDue = parseFloat(balanceText) || 0;
             } else {
-                // Fallback: calculate from selected invoices
                 selectedInvoices.forEach((inv) => {
                     totalDue += parseFloat(inv.total_amount) || 0;
                 });
             }
-            
+
             const received = parseFloat(this.value) || 0;
             const change = received - totalDue;
             const changeValue = change >= 0 ? change.toFixed(2) : '0.00';
-            changeAmount.value = changeValue;
-            formAmount.value = totalDue.toFixed(2);
-            
-            // Update payment details display in invoice preview
+            if (changeAmount) changeAmount.value = changeValue;
+            if (formAmount) formAmount.value = totalDue.toFixed(2);
+
             window.updatePaymentDetailsDisplay();
         });
     }
-    
-    // Update payment method display when changed (reuse paymentMethodRadios from above)
-    paymentMethodRadios.forEach(radio => {
-        radio.addEventListener('change', function() {
-            window.updatePaymentDetailsDisplay();
-        });
-    });
-    
+
     // Function to update payment details display in invoice preview
     window.updatePaymentDetailsDisplay = function() {
         const paymentMethodDisplay = document.getElementById('paymentMethodDisplay');
         const amountReceivedDisplay = document.getElementById('amountReceivedDisplay');
         const changeAmountDisplay = document.getElementById('changeAmountDisplay');
+        const amountReceivedRow = document.getElementById('amountReceivedRow');
+        const changeAmountRow = document.getElementById('changeAmountRow');
         const paymentDetailsSection = document.getElementById('paymentDetailsSection');
-        
+
         if (!paymentDetailsSection) return;
-        
-        // Get selected payment method
-        const selectedMethod = document.querySelector('input[name="payment_method"]:checked');
-        const paymentMethod = selectedMethod ? selectedMethod.value : 'Cash';
-        
-        // Get amount received and change
+
+        const paymentMethod = getActivePaymentMethod();
+        const isCash = paymentMethod === 'Cash';
         const amountReceivedValue = amountReceived ? parseFloat(amountReceived.value) || 0 : 0;
         const changeValue = changeAmount ? parseFloat(changeAmount.value) || 0 : 0;
-        
-        // Update displays
+
         if (paymentMethodDisplay) {
-            paymentMethodDisplay.textContent = paymentMethod;
+            paymentMethodDisplay.textContent = isCash ? 'Cash' : paymentModeLabel;
         }
         if (amountReceivedDisplay) {
-            amountReceivedDisplay.textContent = 'â‚± ' + amountReceivedValue.toFixed(2);
+            amountReceivedDisplay.textContent = '₱ ' + amountReceivedValue.toFixed(2);
         }
         if (changeAmountDisplay) {
-            changeAmountDisplay.textContent = 'â‚± ' + changeValue.toFixed(2);
-            // Highlight change if positive
+            changeAmountDisplay.textContent = '₱ ' + changeValue.toFixed(2);
             if (changeValue > 0) {
                 changeAmountDisplay.classList.add('text-green-600', 'dark:text-green-400', 'font-semibold');
             } else {
                 changeAmountDisplay.classList.remove('text-green-600', 'dark:text-green-400', 'font-semibold');
             }
-            // Show/hide change row based on payment method
-            const changeRow = changeAmountDisplay.closest('.flex.justify-between');
-            if (changeRow) {
-                changeRow.style.display = paymentMethod === 'Cash' ? 'flex' : 'none';
-            }
         }
-        
-        // Show payment details section if invoice is selected
+        if (amountReceivedRow) {
+            amountReceivedRow.style.display = isCash ? 'flex' : 'none';
+        }
+        if (changeAmountRow) {
+            changeAmountRow.style.display = isCash ? 'flex' : 'none';
+        }
+
         if (selectedInvoices.size > 0) {
             paymentDetailsSection.classList.remove('hidden');
         }
     };
-    
-    
+
     // Form validation
     const paymentForm = document.getElementById('paymentForm');
     if (paymentForm) {
         paymentForm.addEventListener('submit', function(e) {
-            const selectedMethod = document.querySelector('input[name="payment_method"]:checked');
-            const paymentMethod = selectedMethod ? selectedMethod.value : 'Cash';
-            
-            // Check if invoices are selected
+            const paymentMethod = getActivePaymentMethod();
+
             if (!selectedInvoices || selectedInvoices.size === 0) {
                 e.preventDefault();
                 alert('Please select at least one invoice.');
                 return false;
             }
-            
-            // Only validate amount for Cash payment method
+
             if (paymentMethod === 'Cash') {
                 const amountReceivedField = document.getElementById('amountReceived');
                 if (!amountReceivedField || !amountReceivedField.value || parseFloat(amountReceivedField.value) <= 0) {
@@ -1924,24 +1845,17 @@ document.addEventListener('DOMContentLoaded', function() {
                     return false;
                 }
             }
-            
-            // PayMongo doesn't need amount validation - it will be handled by PayMongo
         });
     }
-
 });
 
 // Remove invoice from selection - globally accessible for onclick handlers
 function removeInvoice(invoiceId) {
-    if (!selectedInvoices) {
-        console.error('selectedInvoices is not initialized');
-        return;
-    }
+    if (!selectedInvoices) return;
     selectedInvoices.delete(invoiceId);
     window.updateSelectedInvoicesDisplay();
     window.updateInvoicePreview();
     window.updateFormInputs();
-    // Refresh search dropdown
     const invoiceSearch = document.getElementById('invoiceSearch');
     if (invoiceSearch && invoiceSearch.value) {
         invoiceSearch.dispatchEvent(new Event('input'));
@@ -1949,33 +1863,36 @@ function removeInvoice(invoiceId) {
 }
 
 function resetForm() {
-    // Clear selected invoices
-    if (typeof selectedInvoices !== 'undefined') {
+    if (selectedInvoices) {
         selectedInvoices.clear();
     }
-    if (typeof window.updateSelectedInvoicesDisplay !== 'undefined') {
+    if (typeof window.updateSelectedInvoicesDisplay === 'function') {
         window.updateSelectedInvoicesDisplay();
     }
-    if (typeof window.updateInvoicePreview !== 'undefined') {
+    if (typeof window.updateInvoicePreview === 'function') {
         window.updateInvoicePreview();
     }
-    if (typeof window.updateFormInputs !== 'undefined') {
+    if (typeof window.updateFormInputs === 'function') {
         window.updateFormInputs();
     }
-    
-    document.getElementById('invoiceSearch').value = '';
-    document.getElementById('amountReceived').value = '';
-    document.getElementById('changeAmount').value = '';
-    document.querySelector('input[name="payment_method"][value="Cash"]').checked = true;
-    document.getElementById('cashFields').classList.remove('hidden');
-    document.getElementById('ewalletFields').classList.add('hidden');
+
+    const invoiceSearch = document.getElementById('invoiceSearch');
+    const amountReceived = document.getElementById('amountReceived');
+    const changeAmount = document.getElementById('changeAmount');
+    const cashRadio = document.querySelector('input[name="payment_method"][value="Cash"]');
+    const cashFields = document.getElementById('cashFields');
+    const paymongoFields = document.getElementById('paymongoFields');
+    const formPaymentMethod = document.getElementById('formPaymentMethod');
+
+    if (invoiceSearch) invoiceSearch.value = '';
+    if (amountReceived) amountReceived.value = '';
+    if (changeAmount) changeAmount.value = '';
+    if (cashRadio) {
+        cashRadio.checked = true;
+        if (formPaymentMethod) formPaymentMethod.value = 'Cash';
+    }
+    if (cashFields) cashFields.classList.remove('hidden');
+    if (paymongoFields) paymongoFields.classList.add('hidden');
 }
 </script>
-
-<!-- Confirmation Modal for Logout -->
-<div id="confirmModal" class="fixed inset-0 bg-black/50 z-50 hidden items-center justify-center p-4" onclick="closeConfirmModal(event)">
-<div class="bg-white dark:bg-[#1a2634] rounded-xl shadow-xl max-w-md w-full p-6" onclick="event.stopPropagation()">
-<div id="confirmModalContent">
-<!-- Content will be populated by JavaScript -->
-</div>
-<?php $extra_scripts = ob_get_clean(); include ROOT_PATH . '/views/layout/footer.php'; ?>
+<?php layout_end(ob_get_clean()); ?>

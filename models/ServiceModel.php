@@ -24,7 +24,7 @@ class ServiceModel
         $conn   = self::conn();
         $result = $conn->query("
             SELECT service_id, service_name, base_price,
-                   default_duration_minutes, description,
+                   default_duration_minutes,
                    maintenance_period_months, maintenance_interval
             FROM tbl_service_catalog
             WHERE is_active = 1
@@ -41,7 +41,7 @@ class ServiceModel
         $conn   = self::conn();
         $result = $conn->query("
             SELECT service_id, service_name, base_price,
-                   default_duration_minutes, description, is_active,
+                   default_duration_minutes, is_active,
                    maintenance_period_months, maintenance_interval
             FROM tbl_service_catalog
             ORDER BY service_name
@@ -57,7 +57,7 @@ class ServiceModel
         $conn = self::conn();
         $stmt = $conn->prepare("
             SELECT service_id, service_name, base_price,
-                   default_duration_minutes, description, is_active,
+                   default_duration_minutes, is_active,
                    maintenance_period_months, maintenance_interval
             FROM tbl_service_catalog
             WHERE service_id = ? LIMIT 1
@@ -148,15 +148,14 @@ class ServiceModel
         $conn = self::conn();
         $stmt = $conn->prepare("
             INSERT INTO tbl_service_catalog
-                (service_name, base_price, default_duration_minutes, description, is_active)
-            VALUES (?, ?, ?, ?, 1)
+                (service_name, base_price, default_duration_minutes, is_active)
+            VALUES (?, ?, ?, 1)
         ");
         $stmt->bind_param(
-            'sdis',
+            'sdi',
             $data['service_name'],
             $data['base_price'],
-            $data['default_duration_minutes'],
-            $data['description']
+            $data['default_duration_minutes']
         );
         $ok = $stmt->execute();
         $id = $ok ? (int)$conn->insert_id : false;
@@ -172,15 +171,14 @@ class ServiceModel
         $stmt = $conn->prepare("
             UPDATE tbl_service_catalog
                SET service_name = ?, base_price = ?,
-                   default_duration_minutes = ?, description = ?, is_active = ?
+                   default_duration_minutes = ?, is_active = ?
              WHERE service_id = ?
         ");
         $stmt->bind_param(
-            'sdisii',
+            'sdiii',
             $data['service_name'],
             $data['base_price'],
             $data['default_duration_minutes'],
-            $data['description'],
             $data['is_active'],
             $id
         );

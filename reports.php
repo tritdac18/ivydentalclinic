@@ -1,4 +1,4 @@
-﻿<?php
+<?php
 require_once 'config/db.php';
 require_once 'config/security.php';
 
@@ -191,7 +191,7 @@ try {
         SELECT COALESCE(SUM(amount), 0) as total 
         FROM tbl_payments 
         WHERE payment_status = 'Completed' 
-        AND payment_date >= ? AND payment_date <= ?
+        AND COALESCE(payment_date, created_at) >= ? AND COALESCE(payment_date, created_at) <= ?
     ");
         if ($revenue_stmt) {
     $revenue_stmt->bind_param("ss", $start_date_str, $end_date_str);
@@ -208,7 +208,7 @@ try {
         SELECT COALESCE(SUM(amount), 0) as total 
         FROM tbl_payments 
         WHERE payment_status = 'Completed' 
-        AND payment_date >= ? AND payment_date <= ?
+        AND COALESCE(payment_date, created_at) >= ? AND COALESCE(payment_date, created_at) <= ?
     ");
         if ($revenue_prev_stmt) {
     $revenue_prev_stmt->bind_param("ss", $prev_start_str, $prev_end_str);
@@ -359,19 +359,19 @@ try {
     }
     
     if ($trans_service > 0) {
-        $trans_where[] = "sv.service_id = ?";
+        $trans_where[] = "COALESCE(sv.service_id, sv_inv.service_id) = ?";
         $trans_params[] = $trans_service;
         $trans_types[] = 'i';
     }
     
     if (!empty($trans_date_from)) {
-        $trans_where[] = "DATE(p.payment_date) >= ?";
+        $trans_where[] = "DATE(COALESCE(p.payment_date, p.created_at)) >= ?";
         $trans_params[] = $trans_date_from;
         $trans_types[] = 's';
     }
     
     if (!empty($trans_date_to)) {
-        $trans_where[] = "DATE(p.payment_date) <= ?";
+        $trans_where[] = "DATE(COALESCE(p.payment_date, p.created_at)) <= ?";
         $trans_params[] = $trans_date_to;
         $trans_types[] = 's';
     }
@@ -618,31 +618,16 @@ $visits_change = $stats['visits_prev'] > 0 ? (($stats['daily_visits'] - $stats['
 $bookings_change = $stats['bookings_prev'] > 0 ? (($stats['bookings'] - $stats['bookings_prev']) / $stats['bookings_prev']) * 100 : 0;
 $customers_change = $stats['customers_prev'] > 0 ? (($stats['new_customers'] - $stats['customers_prev']) / $stats['customers_prev']) * 100 : 0;
 
-// Output cache prevention meta
-outputCachePreventionMeta();
+$user_name = $admin_name;
+layout_begin(['title' => 'Reports']);
+layout_page_heading('Staff Sales & Performance Reports', 'Overview of clinic revenue and appointment metrics.');
 ?>
-<?php
-$page_title = 'Reports';
-$user_name  = $admin_name;
-include ROOT_PATH . '/views/layout/header.php';
-?>
-<div class="flex min-h-screen">
-    <?php include ROOT_PATH . '/views/layout/sidebar_staff.php'; ?>
-    <div class="flex-1 flex flex-col lg:ml-64">
-        <?php include ROOT_PATH . '/views/layout/topbar.php'; ?>
-<main class="flex-grow w-full max-w-7xl mx-auto px-4 md:px-8 py-8">
-<div class="mb-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-<div>
-<h1 class="text-3xl font-bold tracking-tight text-slate-900 dark:text-white">Staff Sales & Performance Reports</h1>
-<p class="mt-1 text-slate-500 dark:text-slate-400">Overview of clinic revenue and appointment metrics.</p>
-</div>
-</div>
 
 <div class="mb-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-center bg-white dark:bg-[#1a2634] p-4 rounded-xl border border-[#e7ecf3] dark:border-slate-700">
 <div class="flex items-center gap-3 w-full sm:w-auto">
 <div class="relative w-full sm:w-64">
 <span class="material-symbols-outlined absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-lg">calendar_today</span>
-<select id="timePeriod" class="h-10 w-full cursor-pointer rounded-lg border-slate-300 bg-white dark:bg-slate-800 pl-10 pr-8 text-sm font-medium text-slate-700 dark:text-slate-200 hover:border-slate-400 focus:border-primary focus:ring-primary dark:border-slate-700" onchange="window.location.href='reports.php?period=' + this.value + '&tab=<?php echo $active_tab; ?>'">
+<select id="timePeriod" class="h-10 w-full cursor-pointer rounded-lg border-slate-300 bg-white dark:bg-slate-800 pl-10 pr-8 text-sm font-medium text-slate-700 dark:text-slate-200 hover:border-slate-400 focus:border-primary focus:ring-primary dark:border-slate-700" onchange="changeTimePeriod(this.value)">
 <option value="this_week" <?php echo $time_period === 'this_week' ? 'selected' : ''; ?>>This Week</option>
 <option value="this_month" <?php echo $time_period === 'this_month' ? 'selected' : ''; ?>>This Month</option>
 <option value="last_30_days" <?php echo $time_period === 'last_30_days' ? 'selected' : ''; ?>>Last 30 Days</option>
@@ -651,7 +636,7 @@ include ROOT_PATH . '/views/layout/header.php';
 </select>
 </div>
 </div>
-<a href="export_reports_pdf.php?<?php echo http_build_query([
+<a id="exportReportsLink" href="export_reports_pdf.php?<?php echo http_build_query([
     'period' => $time_period,
     'tab' => $active_tab,
     'trans_search' => $trans_search,
@@ -677,7 +662,7 @@ Export
 <div class="flex items-center justify-between">
 <div>
 <p class="text-sm font-medium text-slate-500 dark:text-slate-400">Total Revenue</p>
-<p class="mt-2 text-3xl font-bold text-slate-900 dark:text-white">â‚±<?php echo number_format($stats['revenue'], 2); ?></p>
+<p class="mt-2 text-3xl font-bold text-slate-900 dark:text-white">₱<?php echo number_format($stats['revenue'], 2); ?></p>
 </div>
 <div class="flex h-12 w-12 items-center justify-center rounded-full bg-green-50 dark:bg-green-900/20 text-green-600 dark:text-green-400">
 <span class="material-symbols-outlined">payments</span>
@@ -774,7 +759,7 @@ $customers_icon = $customers_change >= 0 ? 'trending_up' : 'trending_down';
 <span class="material-symbols-outlined mr-2 text-[20px]">history</span>
 Appointment History
 </a>
-<a id="salesTransactionsTabLink" <?php echo $active_tab === 'sales' ? 'aria-current="page" class="border-primary text-primary dark:text-primary-400' : 'class="border-transparent text-slate-500 dark:text-slate-400 hover:border-slate-300 dark:hover:border-slate-600 hover:text-slate-700 dark:hover:text-slate-300'; ?> group inline-flex items-center border-b-2 py-4 px-1 text-sm font-medium cursor-pointer" onclick="switchTab('sales')">
+<a id="salesTransactionsTabLink" class="<?php echo $active_tab === 'sales' ? 'border-primary text-primary dark:text-primary-400' : 'border-transparent text-slate-500 dark:text-slate-400 hover:border-slate-300 dark:hover:border-slate-600 hover:text-slate-700 dark:hover:text-slate-300'; ?> group inline-flex items-center border-b-2 py-4 px-1 text-sm font-medium cursor-pointer" onclick="switchTab('sales')" <?php echo $active_tab === 'sales' ? 'aria-current="page"' : ''; ?>>
 <span class="material-symbols-outlined mr-2 text-[20px]">monetization_on</span>
 Sales/Transactions
 </a>
@@ -894,7 +879,7 @@ if (!empty($trans['service_name'])) {
 }
 ?>
 </td>
-<td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-slate-900 dark:text-white">â‚±<?php echo number_format($trans['amount'], 2); ?></td>
+<td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-slate-900 dark:text-white">₱<?php echo number_format($trans['amount'], 2); ?></td>
 <td class="px-6 py-4 whitespace-nowrap">
 <?php
 $status = strtolower($trans['payment_status']);
@@ -1075,7 +1060,7 @@ if ($status === 'completed') {
 <?php echo htmlspecialchars(ucfirst($apt['status'])); ?>
 </span>
 </td>
-<td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-slate-900 dark:text-white">â‚±<?php echo number_format($apt['price'] ?? 0, 2); ?></td>
+<td class="px-6 py-4 whitespace-nowrap text-sm font-medium text-slate-900 dark:text-white">₱<?php echo number_format($apt['price'] ?? 0, 2); ?></td>
 </tr>
 <?php endforeach; ?>
 <?php endif; ?>
@@ -1118,57 +1103,30 @@ Next
 </div>
 </div>
 </div>
-</main>
-        </main><!-- /.main -->
-    </div><!-- /flex-1 -->
-</div><!-- /flex min-h-screen -->
+
+<!-- Transaction Details Modal -->
+<div id="transactionModal" class="fixed inset-0 bg-black/50 z-50 hidden items-center justify-center p-4" onclick="closeTransactionModal(event)">
+<div class="bg-white dark:bg-[#1a2634] rounded-xl shadow-xl max-w-2xl w-full p-6 max-h-[90vh] overflow-y-auto" onclick="event.stopPropagation()">
+<div id="transactionModalContent">
+<!-- Content will be populated by JavaScript -->
+</div>
+</div>
+</div>
+
 <?php ob_start(); ?>
-
 <script>
-// Logout confirmation
-function confirmLogout(event) {
-    event.preventDefault();
-    const modal = document.getElementById('confirmModal');
-    const content = document.getElementById('confirmModalContent');
-    if (modal && content) {
-        content.innerHTML = `
-            <div class="flex items-center justify-between mb-4">
-                <h3 class="text-lg font-bold text-[#0d131b] dark:text-white">Log Out?</h3>
-                <button onclick="closeConfirmModal()" class="text-[#4c6c9a] hover:text-[#0d131b] dark:text-slate-400 dark:hover:text-white">
-                    <span class="material-symbols-outlined">close</span>
-                </button>
-            </div>
-            <p class="text-sm text-[#4c6c9a] dark:text-slate-400 mb-4">Are you sure you want to log out?</p>
-            <div class="flex gap-2">
-                <button type="button" onclick="closeConfirmModal()" class="flex-1 rounded-lg border border-[#cfd9e7] dark:border-slate-600 bg-white dark:bg-[#1a2634] text-[#0d131b] dark:text-white py-2 text-sm font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors">
-                    No
-                </button>
-                <a href="logout.php" class="flex-1 rounded-lg bg-red-600 text-white py-2 text-sm font-semibold hover:bg-red-700 transition-colors text-center">
-                    Yes
-                </a>
-            </div>
-        `;
-        modal.classList.remove('hidden');
-        modal.classList.add('flex');
-    }
-}
-
-function closeConfirmModal(event) {
-    if (event && event.target !== event.currentTarget) return;
-    const modal = document.getElementById('confirmModal');
-    if (modal) {
-        modal.classList.add('hidden');
-        modal.classList.remove('flex');
-    }
-}
-
-// Close modal on Escape key
+// Close transaction modal on Escape key
 document.addEventListener('keydown', function(e) {
     if (e.key === 'Escape') {
-        closeConfirmModal();
         closeTransactionModal();
     }
 });
+
+function changeTimePeriod(period) {
+    const urlParams = new URLSearchParams(window.location.search);
+    const currentTab = urlParams.get('tab') || '<?php echo $active_tab === 'sales' ? 'sales' : 'appointment'; ?>';
+    window.location.href = 'reports.php?period=' + encodeURIComponent(period) + '&tab=' + encodeURIComponent(currentTab);
+}
 
 // Tab switching functionality
 function switchTab(tab) {
@@ -1176,11 +1134,19 @@ function switchTab(tab) {
     const salesTab = document.getElementById('salesTransactionsContent');
     const appointmentLink = document.getElementById('appointmentHistoryTabLink');
     const salesLink = document.getElementById('salesTransactionsTabLink');
+    const exportLink = document.getElementById('exportReportsLink');
     
     // Update URL without reloading
     const url = new URL(window.location);
     url.searchParams.set('tab', tab);
-    window.history.pushState({}, '', url);
+    window.history.replaceState({}, '', url);
+
+    // Keep export link tab in sync
+    if (exportLink) {
+        const exportUrl = new URL(exportLink.href, window.location.origin);
+        exportUrl.searchParams.set('tab', tab);
+        exportLink.href = exportUrl.pathname.replace(/^\//, '') + exportUrl.search;
+    }
     
     if (tab === 'appointment') {
         appointmentTab.classList.remove('hidden');
@@ -1206,11 +1172,11 @@ function switchTab(tab) {
 // Initialize tab state on page load
 document.addEventListener('DOMContentLoaded', function() {
     const urlParams = new URLSearchParams(window.location.search);
-    const activeTab = urlParams.get('tab') || 'sales';
-    if (activeTab === 'appointment') {
-        switchTab('appointment');
-    } else {
+    const activeTab = urlParams.get('tab') || '<?php echo $active_tab === 'sales' ? 'sales' : 'appointment'; ?>';
+    if (activeTab === 'sales') {
         switchTab('sales');
+    } else {
+        switchTab('appointment');
     }
 });
 
@@ -1379,39 +1345,39 @@ function showTransactionDetails(trans) {
                         <tbody class="bg-white dark:bg-slate-900/60">
                             <tr>
                                 <td class="px-3 py-2 text-slate-800 dark:text-slate-100">Service Price</td>
-                                <td class="px-3 py-2 text-right text-slate-800 dark:text-slate-100">â‚±${servicePrice.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
+                                <td class="px-3 py-2 text-right text-slate-800 dark:text-slate-100">₱${servicePrice.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
                             </tr>
                             ${totalDownpayment > 0 ? `
                             <tr>
                                 <td class="px-3 py-2 text-slate-600 dark:text-slate-300">Less: Downpayment</td>
-                                <td class="px-3 py-2 text-right text-slate-800 dark:text-slate-100">-â‚±${totalDownpayment.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
+                                <td class="px-3 py-2 text-right text-slate-800 dark:text-slate-100">-₱${totalDownpayment.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
                             </tr>
                             ` : ''}
                             <tr>
                                 <td class="px-3 py-2 text-slate-800 dark:text-slate-100 font-semibold">Balance Before Discount</td>
-                                <td class="px-3 py-2 text-right text-slate-800 dark:text-slate-100 font-semibold">â‚±${balanceBeforeDiscount.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
+                                <td class="px-3 py-2 text-right text-slate-800 dark:text-slate-100 font-semibold">₱${balanceBeforeDiscount.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
                             </tr>
                             <tr>
                                 <td class="px-3 py-2 text-slate-600 dark:text-slate-300">${discountLabel}</td>
-                                <td class="px-3 py-2 text-right text-slate-800 dark:text-slate-100">${discountAmount > 0 ? '-â‚±' + discountAmount.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2}) : 'â‚±0.00'}</td>
+                                <td class="px-3 py-2 text-right text-slate-800 dark:text-slate-100">${discountAmount > 0 ? '-₱' + discountAmount.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2}) : '₱0.00'}</td>
                             </tr>
                             <tr>
                                 <td class="px-3 py-2 text-slate-800 dark:text-slate-100 font-semibold">Remaining Balance</td>
-                                <td class="px-3 py-2 text-right text-slate-800 dark:text-slate-100 font-semibold">â‚±${remainingBalance.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
+                                <td class="px-3 py-2 text-right text-slate-800 dark:text-slate-100 font-semibold">₱${remainingBalance.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
                             </tr>
                             <tr>
                                 <td class="px-3 py-2 text-slate-800 dark:text-slate-100">This Payment</td>
-                                <td class="px-3 py-2 text-right text-slate-800 dark:text-slate-100">â‚±${paymentAmount.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
+                                <td class="px-3 py-2 text-right text-slate-800 dark:text-slate-100">₱${paymentAmount.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
                             </tr>
                             <tr>
                                 <td class="px-3 py-2 text-slate-800 dark:text-slate-100">Balance After Payment</td>
-                                <td class="px-3 py-2 text-right text-slate-800 dark:text-slate-100">â‚±${balanceAfterPayment.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
+                                <td class="px-3 py-2 text-right text-slate-800 dark:text-slate-100">₱${balanceAfterPayment.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
                             </tr>
                         </tbody>
                         <tfoot class="bg-slate-50 dark:bg-slate-800/60">
                             <tr>
                                 <td class="px-3 py-2 text-right font-semibold text-slate-900 dark:text-white">Total Paid</td>
-                                <td class="px-3 py-2 text-right font-bold text-primary">â‚±${paymentAmount.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
+                                <td class="px-3 py-2 text-right font-bold text-primary">₱${paymentAmount.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}</td>
                             </tr>
                         </tfoot>
                     </table>
@@ -1443,20 +1409,4 @@ function printTransactionReceipt() {
     }
 }
 </script>
-
-<!-- Transaction Details Modal -->
-<div id="transactionModal" class="fixed inset-0 bg-black/50 z-50 hidden items-center justify-center p-4" onclick="closeTransactionModal(event)">
-<div class="bg-white dark:bg-[#1a2634] rounded-xl shadow-xl max-w-2xl w-full p-6 max-h-[90vh] overflow-y-auto" onclick="event.stopPropagation()">
-<div id="transactionModalContent">
-<!-- Content will be populated by JavaScript -->
-</div>
-</div>
-</div>
-
-<!-- Confirmation Modal for Logout -->
-<div id="confirmModal" class="fixed inset-0 bg-black/50 z-50 hidden items-center justify-center p-4" onclick="closeConfirmModal(event)">
-<div class="bg-white dark:bg-[#1a2634] rounded-xl shadow-xl max-w-md w-full p-6" onclick="event.stopPropagation()">
-<div id="confirmModalContent">
-<!-- Content will be populated by JavaScript -->
-</div>
-<?php $extra_scripts = ob_get_clean(); include ROOT_PATH . '/views/layout/footer.php'; ?>
+<?php layout_end(ob_get_clean()); ?>

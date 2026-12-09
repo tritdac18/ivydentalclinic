@@ -1,4 +1,4 @@
-﻿<?php
+<?php
 require_once 'config/db.php';
 require_once 'config/security.php';
 
@@ -584,14 +584,11 @@ if ($user_type === 'staff' && !$is_viewing_patient) {
 }
 ?>
 <?php
-$page_title = 'Profile';
-include ROOT_PATH . '/views/layout/header.php';
+layout_begin([
+    'title' => 'Profile',
+    'extra_head' => '<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css">' . "\n" . '<script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>',
+]);
 ?>
-<div class="flex min-h-screen">
-    <?php include ROOT_PATH . (($user_type === 'patient') ? '/views/layout/sidebar_patient.php' : '/views/layout/sidebar_staff.php'); ?>
-    <div class="flex-1 flex flex-col lg:ml-64">
-        <?php include ROOT_PATH . '/views/layout/topbar.php'; ?>
-<main class="flex-grow w-full max-w-7xl mx-auto px-4 md:px-8 py-8">
 <?php if ($is_viewing_patient || $is_viewing_staff): ?>
 <div class="mb-6 bg-blue-50 border border-blue-200 text-blue-700 px-4 py-3 rounded-lg dark:bg-blue-900/20 dark:border-blue-800 dark:text-blue-400">
 <div class="flex items-center justify-between">
@@ -609,13 +606,13 @@ include ROOT_PATH . '/views/layout/header.php';
 <div class="flex flex-col gap-8">
 <div class="flex flex-col gap-4">
 <div class="flex items-center gap-2 text-sm">
-<a class="font-medium text-[#4c6c9a] hover:text-primary dark:text-slate-400 dark:hover:text-blue-300" href="<?php echo ($is_viewing_patient && $is_dentist && !$is_admin_only) ? 'dentist_patients.php' : (($is_viewing_patient || $is_viewing_staff) ? 'accounts.php' : 'landing.php'); ?>"><?php echo ($is_viewing_patient && $is_dentist && !$is_admin_only) ? 'Patients' : (($is_viewing_patient || $is_viewing_staff) ? 'Accounts' : 'Home'); ?></a>
+<a class="font-medium text-[#4c6c9a] hover:text-primary dark:text-slate-400 dark:hover:text-blue-300" href="<?php echo ($is_viewing_patient && $is_dentist && !$is_admin_only) ? 'dentist_patients.php' : (($is_viewing_patient || $is_viewing_staff) ? 'accounts.php' : layout_home()); ?>"><?php echo ($is_viewing_patient && $is_dentist && !$is_admin_only) ? 'Patients' : (($is_viewing_patient || $is_viewing_staff) ? 'Accounts' : 'Home'); ?></a>
 <span class="text-[#4c6c9a] dark:text-slate-600">/</span>
 <span class="font-medium text-[#0d131b] dark:text-white">Profile</span>
 </div>
 <div class="flex flex-wrap items-end justify-between gap-4">
 <div>
-                <h1 class="text-3xl font-bold tracking-tight text-[#0d131b] dark:text-white"><?php 
+                <h1 class="text-2xl md:text-3xl font-black tracking-tight text-[#0d131b] dark:text-white"><?php 
                     if ($is_viewing_patient) echo 'Patient';
                     elseif ($is_viewing_staff) echo 'Staff';
                     elseif ($user_type === 'patient') echo 'Customer';
@@ -628,9 +625,9 @@ include ROOT_PATH . '/views/layout/header.php';
 </div>
 <div class="flex gap-3">
 <?php if ($is_viewing_patient || $is_viewing_staff): ?>
-<a href="accounts.php" class="inline-flex items-center justify-center gap-2 rounded-lg bg-slate-200 dark:bg-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-white hover:bg-slate-300 dark:hover:bg-slate-600 transition-all">
+<a href="<?php echo ($is_viewing_patient && $is_dentist && !$is_admin_only) ? 'dentist_patients.php' : 'accounts.php'; ?>" class="inline-flex items-center justify-center gap-2 rounded-lg bg-slate-200 dark:bg-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-white hover:bg-slate-300 dark:hover:bg-slate-600 transition-all">
 <span class="material-symbols-outlined text-[20px]">arrow_back</span>
-<span>Back to Accounts</span>
+<span>Back to <?php echo ($is_viewing_patient && $is_dentist && !$is_admin_only) ? 'Patients' : 'Accounts'; ?></span>
 </a>
 <?php elseif ($edit_mode): ?>
 <a href="profile.php<?php echo $is_viewing_patient ? '?patient_id=' . $viewing_patient_id : ($is_viewing_staff ? '?staff_id=' . $viewing_staff_id : ''); ?>" class="inline-flex items-center justify-center gap-2 rounded-lg bg-slate-200 dark:bg-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-white hover:bg-slate-300 dark:hover:bg-slate-600 transition-all">
@@ -1161,7 +1158,7 @@ else:
 <div class="flex h-full flex-col rounded-xl border border-[#e7ecf3] bg-white dark:bg-[#1a2634] dark:border-slate-700 shadow-sm">
 <div class="flex items-center justify-between border-b border-[#e7ecf3] px-6 py-4 dark:border-slate-700">
 <div class="flex items-center gap-3">
-<div class="rounded-full bg-ivy-green/10 p-2 text-ivy-green dark:bg-ivy-green/20 dark:text-ivy-green">
+<div class="rounded-full bg-emerald-500/10 p-2 text-emerald-600 dark:bg-emerald-500/20 dark:text-emerald-400">
 <span class="material-symbols-outlined">history</span>
 </div>
 <h3 class="text-lg font-bold text-[#0d131b] dark:text-white">Medical History</h3>
@@ -1224,69 +1221,22 @@ Download
 <?php endif; ?>
 </div>
 </div>
-</main>
-        </main><!-- /.main -->
-    </div><!-- /flex-1 -->
-</div><!-- /flex min-h-screen -->
 <?php ob_start(); ?>
-<script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css">
 <script>
-<?php if ($edit_mode): ?>
-flatpickr("#dob", {
-    dateFormat: "m/d/Y",
-    maxDate: "today",
-    defaultDate: "<?php echo htmlspecialchars($dob_input); ?>"
-});
+<?php if ($edit_mode && $user_type === 'patient' && !$is_viewing_patient && !$is_viewing_staff): ?>
+if (document.getElementById('dob') && typeof flatpickr === 'function') {
+    flatpickr("#dob", {
+        dateFormat: "m/d/Y",
+        maxDate: "today",
+        defaultDate: "<?php echo htmlspecialchars($dob_input ?? '', ENT_QUOTES, 'UTF-8'); ?>"
+    });
+}
 <?php endif; ?>
-
-// Logout confirmation
-function confirmLogout(event) {
-    event.preventDefault();
-    const modal = document.getElementById('confirmModal');
-    const content = document.getElementById('confirmModalContent');
-    if (modal && content) {
-        content.innerHTML = `
-            <div class="flex items-center justify-between mb-4">
-                <h3 class="text-lg font-bold text-[#0d131b] dark:text-white">Log Out?</h3>
-                <button onclick="closeConfirmModal()" class="text-[#4c6c9a] hover:text-[#0d131b] dark:text-slate-400 dark:hover:text-white">
-                    <span class="material-symbols-outlined">close</span>
-                </button>
-            </div>
-            <p class="text-sm text-[#4c6c9a] dark:text-slate-400 mb-4">Are you sure you want to log out?</p>
-            <div class="flex gap-2">
-                <button type="button" onclick="closeConfirmModal()" class="flex-1 rounded-lg border border-[#cfd9e7] dark:border-slate-600 bg-white dark:bg-[#1a2634] text-[#0d131b] dark:text-white py-2 text-sm font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors">
-                    No
-                </button>
-                <a href="logout.php" class="flex-1 rounded-lg bg-red-600 text-white py-2 text-sm font-semibold hover:bg-red-700 transition-colors text-center">
-                    Yes
-                </a>
-            </div>
-        `;
-        modal.classList.remove('hidden');
-        modal.classList.add('flex');
-    }
-}
-
-function closeConfirmModal(event) {
-    if (event && event.target !== event.currentTarget) return;
-    const modal = document.getElementById('confirmModal');
-    if (modal) {
-        modal.classList.add('hidden');
-        modal.classList.remove('flex');
-    }
-}
-
-// Close modal on Escape key
-document.addEventListener('keydown', function(e) {
-    if (e.key === 'Escape') {
-        closeConfirmModal();
-    }
-});
 
 // Allergy field management
 function addAllergyField() {
     const container = document.getElementById('allergies-container');
+    if (!container) return;
     const newField = document.createElement('div');
     newField.className = 'flex gap-2 items-center';
     newField.innerHTML = `
@@ -1305,10 +1255,12 @@ function removeAllergy(button) {
     }
 }
 
+let educationCounter = <?php echo isset($existing_education) ? count($existing_education) : 1; ?>;
+
 function addEducationField() {
     const container = document.getElementById('education-container');
     if (!container) return;
-    const index = container.children.length;
+    const index = educationCounter++;
     const newField = document.createElement('div');
     newField.className = 'education-entry border border-slate-200 dark:border-slate-700 rounded-lg p-4 bg-slate-50 dark:bg-slate-800/50';
     newField.innerHTML = `
@@ -1355,25 +1307,4 @@ function removeEducation(button) {
     }
 }
 </script>
-
-<!-- Flatpickr for date picker -->
-<script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css">
-<script>
-<?php if ($edit_mode && $user_type === 'patient'): ?>
-flatpickr("#dob", {
-    dateFormat: "m/d/Y",
-    maxDate: "today",
-    defaultDate: "<?php echo htmlspecialchars($dob_input ?? ''); ?>"
-});
-<?php endif; ?>
-</script>
-
-<!-- Confirmation Modal for Logout -->
-<div id="confirmModal" class="fixed inset-0 bg-black/50 z-50 hidden items-center justify-center p-4" onclick="closeConfirmModal(event)">
-<div class="bg-white dark:bg-[#1a2634] rounded-xl shadow-xl max-w-md w-full p-6" onclick="event.stopPropagation()">
-<div id="confirmModalContent">
-<!-- Content will be populated by JavaScript -->
-</div>
-</div>
-<?php $extra_scripts = ob_get_clean(); include ROOT_PATH . '/views/layout/footer.php'; ?>
+<?php layout_end(ob_get_clean()); ?>
